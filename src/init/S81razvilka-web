@@ -13,6 +13,7 @@ case "$1" in
     start)
         /opt/razvilka/razvilka.sh alias-on || exit 1
         unset LOCK_HELD
+        exec 9>&-
         running || /opt/sbin/lighttpd -f "$CONF"
         ;;
     stop)
