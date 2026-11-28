@@ -20,7 +20,7 @@ case "$1" in
         [ -f "$RZ_TEST_DIR/ai_protect" ] && { echo 'ai_protect=1'; echo 'ai_active=1'; } || { echo 'ai_protect=0'; echo 'ai_active=0'; }
         echo "now=$(date +%s)"
         ;;
-    start) [ -f "$RZ_TEST_DIR/busy-start" ] && exit 2; echo start >> "$RZ_TEST_DIR/actions" ;;
+    start) [ -f "$RZ_TEST_DIR/busy-start" ] && exit 2; echo "start-wait=${LOCK_WAIT:-0}" >> "$RZ_TEST_DIR/actions"; echo start >> "$RZ_TEST_DIR/actions" ;;
     killtest) [ -f "$RZ_TEST_DIR/fail-kill" ] && exit 1; echo killtest >> "$RZ_TEST_DIR/actions" ;;
     lists) [ -f "$RZ_TEST_DIR/busy-lists" ] && exit 2; echo lists >> "$RZ_TEST_DIR/actions" ;;
     ai-on) [ -f "$RZ_TEST_DIR/busy-ai" ] && exit 2; echo ai-on >> "$RZ_TEST_DIR/actions"; touch "$RZ_TEST_DIR/ai_protect" ;;
@@ -429,6 +429,13 @@ busy_writer_preserves_lists() {
 
 run_test 'busy writer preserves saved settings' busy_writer_preserves_lists
 run_test 'disabled scheme hides kill switch test' disabled_scheme_hides_killtest
+panel_actions_wait_for_lock() {
+    set -e
+    rm -f "$T/busy-start"
+    post_page lock-wait.out 'action=start' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    awk '/^start-wait=30$/{found=1} END{exit !found}' "$T/actions"
+}
+
 run_test 'GET sets a strict HttpOnly CSRF cookie' get_sets_csrf_cookie
 run_test 'POST without a CSRF token is rejected' post_requires_token
 run_test 'POST from another origin is rejected' post_requires_same_origin
@@ -458,4 +465,5 @@ run_test 'public journal pages contain only approved events' public_journal_page
 run_test 'log download requires login and preserves every byte' log_download_returns_retained_file
 run_test 'neighbor option populates device form' neighbor_option_populates_device_form
 run_test 'traffic cards show formatted bytes' traffic_cards_show_formatted_bytes
+run_test 'panel actions wait for lock' panel_actions_wait_for_lock
 [ "$FAILURES" -eq 0 ]

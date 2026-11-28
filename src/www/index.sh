@@ -36,6 +36,7 @@ fmt_bytes() { awk -v b="$1" 'BEGIN { if (b < 1000) printf "%d B", b; else if (b 
 redirect() { printf 'Status: 303 See Other\r\nLocation: ?msg=%s%s\r\n\r\n' "$1" "${2:+&host=$2#check}"; exit 0; }
 do_action() {
     msg=$1; shift
+    export LOCK_WAIT=30
     "$@" >/dev/null 2>&1
     rc=$?
     [ "$rc" = 0 ] && redirect "$msg"

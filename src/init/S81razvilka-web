@@ -11,7 +11,7 @@ running() {
 }
 case "$1" in
     start)
-        /opt/razvilka/razvilka.sh alias-on || exit 1
+        /opt/razvilka/razvilka.sh alias-on || echo 'Не удалось применить alias; панель запускается по LAN-адресу' >&2
         unset LOCK_HELD
         exec 9>&-
         running || /opt/sbin/lighttpd -f "$CONF"

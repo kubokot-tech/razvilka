@@ -131,7 +131,9 @@ lock_acquire() {
     mkdir -p "$DIR" "$LISTS" "$(dirname "$LOG")"
     : >> "$LOCK_FILE" || { log 'не удалось открыть файл блокировки'; return 1; }
     exec 9>>"$LOCK_FILE"
-    if ! flock -n 9; then
+    rc=0
+    if [ "${LOCK_WAIT:-0}" -gt 0 ]; then flock -w "$LOCK_WAIT" 9 || rc=$?; else flock -n 9 || rc=$?; fi
+    if [ "$rc" -ne 0 ]; then
         exec 9>&-
         log 'другая операция ещё выполняется, повторите позже'
         return 2
