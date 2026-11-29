@@ -333,6 +333,10 @@ button.danger{color:var(--bad)}
 button.danger:hover{background:var(--badb);border-color:var(--bad)}
 .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .actions button{width:100%}
+.operation-status{position:fixed;inset-inline:16px;inset-block-end:16px;margin-inline:auto;max-width:380px;display:flex;align-items:center;gap:10px;padding:12px 16px;border-radius:14px;background:var(--card);border:1px solid var(--acc);box-shadow:var(--sh);z-index:20;font-size:14px}
+.operation-status[hidden]{display:none!important}.operation-spinner{appearance:none;width:18px;height:18px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--acc);animation:spin .9s linear infinite;flex:none}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media (prefers-reduced-motion:reduce){.operation-spinner{animation:none}}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:15px;background:var(--bg2);border:1px solid var(--line)}
 .seg button{width:100%;flex-direction:column;gap:1px;border:0;background:transparent;color:var(--mut);border-radius:11px;padding:9px 10px;min-height:52px}
 .seg button small{font-weight:500;font-size:12px;opacity:.85}
@@ -687,6 +691,24 @@ log_source=/dev/null
 awk -v cursor="$(param log_end "$q")" -f "$DIR/journal.awk" "$log_source" || echo '<p class="journal-empty">Не удалось прочитать журнал.</p>'
 cat <<EOF
 </section>
+<div id="operation-status" class="operation-status" role="status" aria-live="polite" aria-atomic="true" hidden>
+<progress class="operation-spinner" aria-label="Операция выполняется"></progress>
+<span>Операция выполняется. Не закрывайте страницу.</span>
+</div>
+<script>
+(function () {
+    var status = document.getElementById('operation-status');
+    if (!status) return;
+    document.querySelectorAll('form[method="post"]').forEach(function (form) {
+        form.addEventListener('submit', function () {
+            status.hidden = false;
+            document.body.setAttribute('aria-busy', 'true');
+            var button = form.querySelector('button[type="submit"], button:not([type])');
+            if (button) button.disabled = true;
+        });
+    });
+})();
+</script>
 <footer>Скрипт: <code>/opt/razvilka/razvilka.sh</code> · настройки: <code>/opt/razvilka/razvilka.conf</code></footer>
 </main></body></html>
 EOF
