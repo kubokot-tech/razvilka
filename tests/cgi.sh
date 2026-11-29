@@ -436,6 +436,15 @@ panel_actions_wait_for_lock() {
     awk '/^start-wait=30$/{found=1} END{exit !found}' "$T/actions"
 }
 
+operation_progress_is_accessible_and_prevents_double_submit() {
+    set -e
+    get_page progress.out
+    awk 'index($0, "id=\"operation-status\"") {status=1} index($0, "role=\"status\" aria-live=\"polite\"") {live=1} index($0, " hidden>") {hidden=1} END{exit !(status&&live&&hidden)}' "$T/progress.out"
+    awk 'index($0, "<span class=\"rkn-spinner\" aria-hidden=\"true\">РКН</span>") {found=1} END{exit !found}' "$T/progress.out"
+    awk 'index($0, ".rkn-spinner::after") {found=1} END{exit !found}' "$T/progress.out"
+    awk 'index($0, "addEventListener") && index($0, "submit") {listener=1} index($0, "status.hidden = false") {shown=1} index($0, "button.disabled = true") {disabled=1} index($0, "prefers-reduced-motion:reduce") {reduced=1} END{exit !(listener&&shown&&disabled&&reduced)}' "$T/progress.out"
+}
+
 run_test 'GET sets a strict HttpOnly CSRF cookie' get_sets_csrf_cookie
 run_test 'POST without a CSRF token is rejected' post_requires_token
 run_test 'POST from another origin is rejected' post_requires_same_origin
@@ -466,4 +475,5 @@ run_test 'log download requires login and preserves every byte' log_download_ret
 run_test 'neighbor option populates device form' neighbor_option_populates_device_form
 run_test 'traffic cards show formatted bytes' traffic_cards_show_formatted_bytes
 run_test 'panel actions wait for lock' panel_actions_wait_for_lock
+run_test 'operation progress is accessible and prevents double submit' operation_progress_is_accessible_and_prevents_double_submit
 [ "$FAILURES" -eq 0 ]
