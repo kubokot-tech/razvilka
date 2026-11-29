@@ -85,13 +85,14 @@ ai_refresh() {
 }
 ai_ok() {
     ai_is_on || return 1
-    ip rule show | grep -q "^$AI_PRIO:.*lookup $AI_TABLE" || return 1
+    rule_status "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || return 1
-    ip route show table $AI_TABLE | awk -v file="$AI_RESOLVED" '
-        BEGIN { while ((getline line < file) > 0) want[line]=1 }
-        $1 == "prohibit" { p=$2; sub(/\/32$/, "", p); have[p]=1 }
-        END { for (p in want) if (!(p in have)) exit 1 }
-    '
+    routes=$(table_routes "$AI_TABLE") || return 1
+    printf '%s\n' "$routes" | awk '
+        FILENAME == ARGV[1] { if (NF) { sub(/\/32$/, "", $1); want[$1]=1; required=1 }; next }
+        $1 == "prohibit" { sub(/\/32$/, "", $2); delete want[$2] }
+        END { if (!required) exit 1; for (p in want) exit 1 }
+    ' "$AI_RESOLVED" -
 }
 ai_apply() {
     ai_is_on || return 0
@@ -110,15 +111,17 @@ ai_apply() {
     rule_ensure $AI_PRIO $AI_TABLE || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
     flush_cache
     ai_ok || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
-    ip route show table $AI_TABLE | awk '$1 == "prohibit" {print $2; next} {print $1}' | sort -u > "$DIR/ai.routes.existing"
+    routes=$(table_routes "$AI_TABLE") || return 1
+    printf '%s\n' "$routes" | awk '
+        FILENAME == ARGV[1] { sub(/\/32$/, "", $1); keep[$1]=1; next }
+        NF { p=($1 == "prohibit" ? $2 : $1); sub(/\/32$/, "", p)
+             if (!(p in keep) && !seen[p]++) print p }
+    ' "$AI_RESOLVED" - > "$DIR/ai.routes.stale" || return 1
     while read -r p; do
         [ -n "$p" ] || continue
-        p=${p%/32}
-        if ! grep -qxF "$p" "$AI_RESOLVED"; then
-            ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
-            ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
-        fi
-    done < "$DIR/ai.routes.existing"
+        ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
+        ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
+    done < "$DIR/ai.routes.stale"
     flush_cache
 }
 ai_off() {

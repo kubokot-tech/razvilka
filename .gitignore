@@ -2,3 +2,5 @@
 dist/.b64
 .DS_Store
 .test-tmp*/
+HANDOFF.md
+VPN-CONTEXT.md

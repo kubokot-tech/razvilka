@@ -427,6 +427,11 @@ ai_ok_checks_exact_prefixes() {
     setup_router ai-exact-ok
     : > "$T/vpn-present"
     source_router ai-on
+    echo '203.0.113.70/32' >> "$T/ai.resolved"
+    router ai-apply
+    router status-kv > "$T/status.out"
+    grep -Fxq 'ai_active=1' "$T/status.out"
+    grep -Fxq 'prohibit 203.0.113.70 metric 100' "$T/routes1019"
     awk '$2 != "160.79.104.0/23"' "$T/routes1019" > "$T/routes.new"
     echo 'prohibit 1.2.3.4' >> "$T/routes.new"; mv "$T/routes.new" "$T/routes1019"
     router status-kv > "$T/status.out"

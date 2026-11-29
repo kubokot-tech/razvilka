@@ -36,7 +36,6 @@ fmt_bytes() { awk -v b="$1" 'BEGIN { if (b < 1000) printf "%d B", b; else if (b 
 redirect() { printf 'Status: 303 See Other\r\nLocation: ?msg=%s%s\r\n\r\n' "$1" "${2:+&host=$2#check}"; exit 0; }
 do_action() {
     msg=$1; shift
-    export LOCK_WAIT=30
     "$@" >/dev/null 2>&1
     rc=$?
     [ "$rc" = 0 ] && redirect "$msg"
@@ -55,13 +54,14 @@ valid_ipv4() {
 # ---------- действия (POST) ----------
 if [ "$REQUEST_METHOD" = POST ]; then
     csrf_check
+    export LOCK_WAIT=30
     body=$(head -c "${CONTENT_LENGTH:-0}")
     exec </dev/null   # дальше никто не должен читать соединение с браузером
     a=$(param action "$body")
     case "$a" in
         add_entry|save_list|contact)
             exec 9>>"$DIR/.lockf" || redirect action_error
-            "${RZ_TEST_FLOCK:-flock}" -n 9 || redirect busy
+            "${RZ_TEST_FLOCK:-flock}" -w "$LOCK_WAIT" 9 || redirect busy
             # CLI inherits fd 9 with the same pending settings transaction.
             export LOCK_HELD=1
             ;;
@@ -188,7 +188,7 @@ q=$QUERY_STRING
 msg=$(param msg "$q")
 host=$(param host "$q" | tr -cd 'A-Za-z0-9.-' | head -c 253)
 
-eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
+eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_+-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
 
 case "$msg" in
     started) m="Основные правила маршрутизации включены." ;;  stopped) m="Основные правила выключены. Отдельные правила для устройств, AI-сервисов и IPv6 по-прежнему действуют, если вы их включили." ;;
@@ -223,11 +223,11 @@ case "$msg" in
     *) m= ;;
 esac
 
-if [ "$S_enabled" != 1 ]; then st="off"; stt="Основные правила выключены"; std="Роутер использует обычные маршруты. Ручные списки временно отключены."
+if [ "$S_enabled" != 1 ]; then st="off"; stt="Основные правила выключены"; std="Без индивидуального правила устройство использует обычный маршрут роутера."
     [ "$S_ai_active" = 1 ] && std="$std Защита адресов Claude Code и ChatGPT остаётся включённой."
 elif [ "$S_killtest" = 1 ]; then st="warn"; stt="Идёт проверка блокировки"; std="Роутер временно применил ограничения на случай сбоя VPN. Проверку можно остановить в разделе «Управление»."
-elif [ "$S_tunnel" = 1 ] && [ "$S_rule" = 1 ]; then st="ok"; stt="Основной VPN работает"; std="По общим правилам российские IPv4-адреса доступны напрямую, зарубежные — через VPN."
-elif [ "$S_kill" = 1 ]; then st="bad"; stt="Действует блокировка"; std="Роутер ограничил прямой доступ к зарубежным адресам. Доступ через провайдера определяется выбранным режимом и списками исключений."
+elif [ "$S_tunnel" = 1 ] && [ "$S_rule" = 1 ]; then st="ok"; stt="Основной VPN работает"; std="Российские IPv4-адреса идут напрямую, зарубежные — через VPN."
+elif [ "$S_kill" = 1 ]; then st="bad"; stt="Действует блокировка"; std="Роутер ограничил прямой доступ к зарубежным адресам. Российские сети и разрешённые исключения остаются доступны через провайдера."
 elif [ "$S_tunnel" != 1 ] && [ "$S_rule" != 1 ]; then st="bad"; stt="Основной VPN недоступен"; std="Основное правило VPN сейчас отключено. Для устройств без отдельных правил роутер использует обычный маршрут провайдера."
     [ "$S_ai_active" = 1 ] && std="$std Для защищённых AI-адресов прямой маршрут через провайдера запрещён."
 elif [ "$S_tunnel" != 1 ]; then st="warn"; stt="VPN не отвечает"; std="Неудачных проверок подряд — ${S_fails:-0}. Роутер проверяет связь каждую минуту."
@@ -287,13 +287,14 @@ color:var(--mut);text-decoration:none;font-size:13.5px;font-weight:600;border:1p
 .msg{display:flex;gap:10px;align-items:flex-start;background:var(--accs);color:var(--fg);border:1px solid var(--line);
 border-left:4px solid var(--acc);border-radius:14px;padding:12px 14px;margin-bottom:16px}
 .msg svg{color:var(--acc);margin-top:2px}
-.hero{--c:var(--off);--cb:var(--offb);position:relative;overflow:hidden;display:flex;gap:18px;align-items:center;
+.hero{--c:var(--off);--cb:var(--offb);position:relative;overflow:hidden;display:grid;grid-template-columns:auto minmax(0,1fr) minmax(180px,228px);gap:18px;align-items:center;
 padding:22px;border-radius:24px;margin-bottom:14px;border:1px solid var(--line);box-shadow:var(--sh);
 background:linear-gradient(135deg,var(--cb) 0%,var(--cb) 35%,var(--card) 100%)}
 .hero.ok{--c:var(--ok);--cb:var(--okb)}.hero.bad{--c:var(--bad);--cb:var(--badb)}
 .hero.warn{--c:var(--warn);--cb:var(--warnb)}.hero.off{--c:var(--off);--cb:var(--offb)}
 .hero:before{content:"";position:absolute;right:-70px;top:-90px;width:260px;height:260px;border-radius:50%;background:var(--c);opacity:.07}
 .hero:after{content:"";position:absolute;right:30px;bottom:-110px;width:180px;height:180px;border-radius:50%;background:var(--c);opacity:.05}
+.hero:before,.hero:after{pointer-events:none}
 .hero .ico{position:relative;z-index:1;width:68px;height:68px;border-radius:22px;display:grid;place-items:center;
 background:var(--c);color:var(--card);box-shadow:0 12px 26px -12px var(--c)}
 .hero .txt{position:relative;z-index:1;min-width:0}
@@ -304,6 +305,8 @@ background:var(--c);animation:ping 2.2s cubic-bezier(0,0,.2,1) infinite}
 @keyframes ping{0%{transform:scale(1);opacity:.55}80%,100%{transform:scale(3);opacity:0}}
 .hero h2{font-size:23px;line-height:1.25;margin:4px 0 4px;letter-spacing:-.015em}
 .hero p{margin:0;color:var(--mut)}
+.power-control{position:relative}.power-control button{width:100%}.power-control small{display:block;margin-top:6px;color:var(--mut);font-size:12px;line-height:1.4}
+@media(max-width:639px){.hero{grid-template-columns:auto minmax(0,1fr);gap:12px}.hero .ico{width:42px;height:42px;border-radius:12px}.hero .ico svg{width:24px;height:24px}.power-control{grid-column:1/-1}.power-control small{text-align:center}}
 .tiles{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-bottom:22px}
 .tile{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:13px 14px;box-shadow:var(--sh)}
 .tile .k{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--mut)}
@@ -334,10 +337,17 @@ button.danger:hover{background:var(--badb);border-color:var(--bad)}
 .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .actions button{width:100%}
 .operation-status{position:fixed;inset-inline:16px;inset-block-end:16px;margin-inline:auto;max-width:380px;display:flex;align-items:center;gap:10px;padding:12px 16px;border-radius:14px;background:var(--card);border:1px solid var(--acc);box-shadow:var(--sh);z-index:20;font-size:14px}
-.operation-status[hidden]{display:none!important}.rkn-spinner{position:relative;display:inline-grid;place-content:center;width:24px;height:24px;border:2px solid currentColor;border-radius:50%;color:var(--acc);font:700 8px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;animation:spin .9s linear infinite;flex:none}
-.rkn-spinner::after{content:"";position:absolute;width:150%;height:2px;background:currentColor;border-radius:2px;transform:rotate(-45deg)}
+.operation-status[hidden]{display:none}
+.rkn-spinner{width:52px;height:52px;display:block}
+.rkn-spinner .progress-arc{transform-origin:32px 32px;animation:spin 1.4s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.operation-spinner{animation:none}}
+.section-nav{display:flex;flex-wrap:wrap;column-gap:18px;margin:0 0 12px;border-bottom:1px solid var(--line)}
+.section-nav a{display:inline-flex;align-items:center;min-height:44px;color:var(--fg);font-size:14px;font-weight:600;text-decoration:none}
+.section-nav a:hover{text-decoration:underline}
+.card.fold{padding-block:0}.fold>summary,.setting>summary{padding-block:12px;cursor:pointer;font-weight:650}
+.card.fold[open]{padding-bottom:16px}.fold .tiles{margin:6px 0}
+.setting{border-top:1px solid var(--line);margin-top:12px}
+.setting>summary{min-height:44px}.setting>summary:focus-visible,.fold>summary:focus-visible{outline:3px solid var(--acc);outline-offset:2px}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:15px;background:var(--bg2);border:1px solid var(--line)}
 .seg button{width:100%;flex-direction:column;gap:1px;border:0;background:transparent;color:var(--mut);border-radius:11px;padding:9px 10px;min-height:52px}
 .seg button small{font-weight:500;font-size:12px;opacity:.85}
@@ -365,10 +375,10 @@ font:12.5px/1.6 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;overflow
 .tag{display:inline-flex;align-items:center;gap:7px;font-weight:700;color:var(--lc);background:var(--lb);border-radius:999px;padding:4px 12px 4px 10px}
 .tag i{width:8px;height:8px;border-radius:50%;background:var(--lc)}
 .fn{font:12px var(--mono);color:var(--mut)}
-.list textarea{font:13px/1.6 var(--mono);min-height:220px;resize:vertical}
+.list textarea{font:13px/1.6 var(--mono);min-height:128px;resize:vertical}
 .list textarea:focus{border-color:var(--lc)}
 .list button{width:100%;margin-top:10px}
-footer{text-align:center;color:var(--mut);font-size:12.5px;margin-top:22px}
+
 @media (min-width:640px){
 main{padding:28px 24px 48px}
 .tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
@@ -386,7 +396,7 @@ main{padding:28px 24px 48px}
 .top p{grid-column:1/-1;grid-row:2}
 .top .ref{grid-row:1;margin-left:0}
 }
-@media (max-width:380px){.hero{flex-direction:column;align-items:flex-start}.top .refresh span{display:none}}
+@media (max-width:380px){.top .refresh span{display:none}}
 @media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
 .res{margin-top:14px;display:grid;gap:10px}
 .rsum{margin:0;font-size:16px}.rsum .tv{color:var(--vpn)}.rsum .ti{color:var(--isp)}
@@ -440,7 +450,7 @@ main{padding:28px 24px 48px}
 <header class="top">
 <div class="logo" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="40" height="40" aria-hidden="true" focusable="false"><defs><linearGradient id="rzv-mark-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6359f0"/><stop offset="1" stop-color="#3a2fc2"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#rzv-mark-bg)"/><g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"><path d="M32 39 C32 29 19 28 19 15 M12.5 20.5 L19 14 L25.5 20.5" stroke="#4fd3b5"/><path d="M32 39 C32 29 45 28 45 15 M38.5 20.5 L45 14 L51.5 20.5" stroke="#cbbcff"/><path d="M32 53 V39" stroke="#fff"/></g><circle cx="32" cy="39" r="5.5" fill="#fff"/></svg></div>
 <div class="brand"><h1>Razvilka</h1><p><strong>Развилка для трафика на роутерах Keenetic и Netcraze:</strong> российское — напрямую, иностранное — через VPN.</p></div>
-<a class="ref refresh" href="?"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span>Обновить</span></a>
+<a class="ref refresh" href="?" aria-label="Обновить страницу"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg><span>Обновить</span></a>
 <a class="ref" href="/status" title="Страница статуса без пароля"><span>Статус</span></a>
 </header>
 EOF
@@ -449,8 +459,19 @@ cat <<EOF
 <section class="hero $st" aria-live="polite">
 <div class="ico" aria-hidden="true"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">$ico</svg></div>
 <div class="txt"><div class="kick"><span class="dot"></span>Состояние</div><h2>$stt</h2><p>$std</p></div>
+<form method="post" class="power-control" aria-label="Основные правила Развилки">
+<button type="submit" name="action" aria-describedby="power-help"$(if [ "$S_enabled" = 1 ]; then echo ' value="stop"'; else echo ' value="start" class="pri"'; fi)>
+<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M12 3v9M7.1 5.8a8 8 0 1 0 9.8 0"/></svg>
+$([ "$S_enabled" = 1 ] && echo 'Выключить Развилку' || echo 'Включить Развилку')</button>
+<small id="power-help">Правила устройств, AI-защита и IPv6 переключаются отдельно.</small>
+</form>
 </section>
 
+<nav class="section-nav" aria-label="Разделы панели">
+<a href="#check">Маршрут</a><a href="#devices">Устройства</a><a href="#lists">Списки</a><a href="#journal">Журнал</a>
+</nav>
+<details class="card fold" id="traffic"$(if { [ "$S_ai_protect" = 1 ] && [ "$S_ai_active" != 1 ]; } || { [ "${S_devices_n:-0}" -gt 0 ] && [ "$S_devices_active" != 1 ]; }; then echo ' open'; fi)>
+<summary>Состояние сети и трафик</summary>
 <div class="tiles">
 <div class="tile"><span class="k">VPN-туннель</span><span class="v"><i class="led $([ "$S_tunnel" = 1 ] && echo on || echo no)"></i>$([ "$S_tunnel" = 1 ] && echo "отвечает" || echo "не отвечает")</span>${S_vpn_ip:+<small>$S_vpn_ip</small>}</div>
 <div class="tile"><span class="k">Дополнительный VPN</span><span class="v">${S_vpn2_if:-не настроен}</span><small>$([ -z "$S_vpn2_if" ] && echo "задаётся при установке или обновлении" || { [ "$S_vpn2_tunnel" = 1 ] && echo "отвечает" || echo "не отвечает"; })</small></div>
@@ -463,6 +484,16 @@ cat <<EOF
 <div class="tile"><span class="k">Внешний IPv6</span><span class="v">$([ "$S_ipv6_blocked" = 1 ] && echo "заблокирован" || echo "разрешён")</span></div>
 <div class="tile"><span class="k">Выход к провайдеру</span><span class="v">${S_gw:-${S_wan_dev:-—}}</span>$([ -z "$S_gw" ] && [ -n "$S_wan_dev" ] && echo '<small>маршрут без шлюза</small>')</div>
 </div>
+
+<h3 class="sub">Трафик интерфейсов</h3>
+<div class="tiles">
+<div class="tile"><span class="k">$S_vpn_if · RX</span><span class="v">$(fmt_bytes "${S_vpn_rx_bytes:-0}")</span><small>получено через основной VPN</small></div>
+<div class="tile"><span class="k">$S_vpn_if · TX</span><span class="v">$(fmt_bytes "${S_vpn_tx_bytes:-0}")</span><small>отправлено через основной VPN</small></div>
+<div class="tile"><span class="k">$S_isp_if · RX</span><span class="v">$(fmt_bytes "${S_isp_rx_bytes:-0}")</span><small>получено через провайдера</small></div>
+<div class="tile"><span class="k">$S_isp_if · TX</span><span class="v">$(fmt_bytes "${S_isp_tx_bytes:-0}")</span><small>отправлено через провайдера</small></div>
+</div>
+<p class="mut">Объём данных с момента запуска каждого интерфейса. При аппаратном ускорении часть трафика может не попасть в счётчики.</p>
+</details>
 
 <section class="card check" id="check">
 <h2><span class="b" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4 4"/></svg></span>Проверка маршрута</h2>
@@ -554,18 +585,13 @@ cat <<EOF
 <p class="mut" style="margin:12px 0 0">Проверка учитывает правила устройства, с которого открыта панель.</p>
 </section>
 
-<section class="card">
+<section class="card" id="manage">
 <h2><span class="b" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg></span>Управление</h2>
 <div class="actions">
-$(if [ "$S_enabled" = 1 ]; then echo '<form method="post"><button class="danger" name="action" value="stop">Отключить основные правила</button></form>'; else echo '<form method="post"><button class="pri" name="action" value="start">Включить основные правила</button></form>'; fi)
 <form method="post"><button name="action" value="check">Проверить соединение</button></form>
-<form method="post"><button class="danger" name="action" value="vpn_restart">Перезапустить VPN</button></form>
-<form method="post"><button name="action" value="update">Обновить список сетей РФ</button></form>
-<form method="post"><button name="action" value="doctor">Диагностика</button></form>
-<a class="btn" href="#journal">Журнал</a>
-<form method="post"><button name="action" value="backup">Создать резервную копию</button></form>
 </div>
-
+<details class="setting"$(if [ "$S_killtest" = 1 ] || { [ "$msg" = saved ] && [ "${ln:-}" = allow ]; }; then echo ' open'; else case "$msg" in (mode|ai_on|ai_off|ipv6_on|ipv6_off|killtest|killtest_off) echo ' open';; esac; fi)>
+<summary>Защита и поведение при сбое VPN</summary>
 <div class="sub">При сбое основного VPN</div>
 <p class="mut" style="margin:-4px 0 10px">Во время работы роутер переключается после двух неудачных проверок подряд. При запуске без VPN блокировка действует сразу, если она выбрана.</p>
 <div class="seg seg3" role="group" aria-label="Режим при сбое VPN">
@@ -602,6 +628,16 @@ fi)
 <div class="inline">
 $(if [ "$S_killtest" = 1 ]; then echo '<form method="post"><button class="pri" name="action" value="killtest_off">Остановить тест</button></form>'; elif [ "$S_enabled" = 1 ]; then echo '<form method="post"><button name="action" value="killtest">Проверить блокировку на 3 минуты</button></form>'; fi)
 </div>
+</details>
+<details class="setting"$(case "$msg" in (updated|vpn_restart|doctor|backup_done) echo ' open';; esac)>
+<summary>Обслуживание</summary>
+<div class="actions">
+<form method="post"><button class="danger" name="action" value="vpn_restart">Перезапустить VPN</button></form>
+<form method="post"><button name="action" value="update">Обновить список сетей РФ</button></form>
+<form method="post"><button name="action" value="doctor">Диагностика</button></form>
+<form method="post"><button name="action" value="backup">Создать резервную копию</button></form>
+</div>
+</details>
 </section>
 $(if [ "$msg" = doctor ]; then printf '<section class="card"><h2>Диагностика</h2><pre>%s</pre></section>' "$(cat "$DIR/doctor.txt" 2>/dev/null | esc)"; fi)
 $(if [ "$msg" = backup_done ]; then f=$(param file "$q" | tr -cd 'A-Za-z0-9._-'); [ -n "$f" ] && printf '<section class="card"><h2>Резервная копия</h2><p class="mut">В архиве есть пароль панели и настройки сети. Храните копию там, где только у вас есть доступ.</p><a class="btn" href="/backup?f=%s">Скачать архив</a></section>' "$f"; fi)
@@ -609,7 +645,8 @@ $(if [ "$msg" = backup_done ]; then f=$(param file "$q" | tr -cd 'A-Za-z0-9._-')
 <section class="card" id="devices">
 <h2><span class="b" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span><span id="devices-title">Отдельные устройства</span></h2>
 <p class="mut">Правило привязано к IPv4 устройства и имеет приоритет перед ручными списками и AI-защитой. Закрепите адрес устройства в настройках DHCP роутера. В режиме «Всё напрямую, кроме списка VPN» через выбранный туннель идут адреса из <a href="#l-vpn">списка «Всегда через VPN»</a>. Если туннель упадёт, эти адреса будут заблокированы, остальные останутся доступны через провайдера.</p>
-<div class="table-container">
+$(if [ ! -s "$DIR/devices.conf" ]; then echo '<p class="mut">Индивидуальных правил пока нет.</p>'; fi)
+<div class="table-container"$([ -s "$DIR/devices.conf" ] || echo ' hidden')>
 <div class="table-wrapper" tabindex="0" role="region" aria-labelledby="devices-title">
 <table><thead><tr><th id="dev-col-name">Устройство</th><th id="dev-col-ip">IPv4</th><th id="dev-col-policy">Политика</th><th id="dev-col-vpn">VPN</th><th id="dev-col-actions">Действия</th></tr></thead><tbody>
 $(
@@ -633,14 +670,15 @@ if [ -f "$DIR/devices.conf" ]; then
 fi
 )
 </tbody></table></div></div>
+<details class="setting"$([ "${S_devices_n:-0}" -gt 0 ] || echo ' open')><summary>Новое устройство</summary>
 <form method="post" action="?" class="device-add" aria-label="Добавить устройство">
 <input type="hidden" name="action" value="device_save">
-$(if [ -n "$($FVPN neighbors 2>/dev/null)" ]; then
-    echo '<label for="device-neighbor">Подключённое устройство</label><select id="device-neighbor" name="neighbor"><option value="">Выберите из списка</option>'
-    $FVPN neighbors 2>/dev/null | while IFS='|' read -r nip nmac nname nsrc; do
+$(neighbors=$($FVPN neighbors 2>/dev/null); if [ -n "$neighbors" ]; then
+    echo '<label for="device-neighbor">Подключённое устройство<select id="device-neighbor" name="neighbor"><option value="">Выберите из списка</option>'
+    printf '%s\n' "$neighbors" | while IFS='|' read -r nip nmac nname nsrc; do
         printf '<option value="%s">%s — %s (%s)</option>\n' "$(printf '%s' "$nip" | esc)" "$(printf '%s' "$nip" | esc)" "$(printf '%s' "${nname:-без имени}" | esc)" "$(printf '%s' "$nmac" | esc)"
     done
-    echo '</select>'
+    echo '</select></label>'
 fi)
 <label>Название<input name="name" maxlength="80" placeholder="Рабочий ноутбук"></label>
 <label>IPv4-адрес вручную<input name="ip" inputmode="decimal" pattern="[0-9.]{7,15}" maxlength="15" placeholder="192.168.1.50"></label>
@@ -648,32 +686,25 @@ fi)
 <label>VPN<select name="vpn"><option value="primary">Основной: $S_vpn_if</option><option value="secondary"$([ -z "$S_vpn2_if" ] && echo ' disabled')>Дополнительный: ${S_vpn2_if:-не настроен}</option></select></label>
 <button class="pri" type="submit">Добавить устройство</button>
 </form>
+</details>
 </section>
 
-<article class="card" id="traffic">
-<h2><span class="b" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 17h16M7 12h10M10 7h4M13 2h2M13 22h2"/></svg></span>Трафик интерфейсов</h2>
-<div class="tiles">
-<div class="tile"><span class="k">$S_vpn_if · RX</span><span class="v">$(fmt_bytes "${S_vpn_rx_bytes:-0}")</span><small>получено через основной VPN</small></div>
-<div class="tile"><span class="k">$S_vpn_if · TX</span><span class="v">$(fmt_bytes "${S_vpn_tx_bytes:-0}")</span><small>отправлено через основной VPN</small></div>
-<div class="tile"><span class="k">$S_isp_if · RX</span><span class="v">$(fmt_bytes "${S_isp_rx_bytes:-0}")</span><small>получено через провайдера</small></div>
-<div class="tile"><span class="k">$S_isp_if · TX</span><span class="v">$(fmt_bytes "${S_isp_tx_bytes:-0}")</span><small>отправлено через провайдера</small></div>
-</div>
-<p class="mut">Объём данных с момента запуска каждого интерфейса. При аппаратном ускорении часть трафика может не попасть в счётчики.</p>
-</article>
 
-<section class="card">
+
+<section class="card" id="lists">
 <h2><span class="b" aria-hidden="true"><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6h11M9 12h11M9 18h11"/><path d="M4.5 6h.01M4.5 12h.01M4.5 18h.01"/></svg></span>Ручные списки</h2>
+<details class="setting"><summary>Какие адреса можно добавить</summary>
 <div class="chips"><span>домен <b>kion.ru</b></span><span>IP <b>1.2.3.4</b></span><span>подсеть <b>5.6.0.0/16</b></span><span>автономная система <b>AS13238</b></span><span><b>#</b> комментарий</span></div>
 <p class="mut" style="margin:0">По одной записи на строку. Поддомены — отдельно (<code>www.kion.ru</code>), русские домены — в punycode (<code>xn--...</code>).
-Роутер запрашивает IPv4-адреса доменов при сохранении и затем каждый час. Подсети автономных систем обновляются по данным RIPEstat. Правила устройств и AI-защиты имеют приоритет.</p>
+Роутер запрашивает IPv4-адреса доменов при сохранении и затем каждый час. Подсети автономных систем обновляются по данным RIPEstat. Правила устройств и AI-защиты имеют приоритет.</p></details>
 <div class="lists">
 <form method="post" class="list isp"><input type="hidden" name="action" value="save_list"><input type="hidden" name="list" value="isp">
 <div class="lh"><label class="tag" for="l-isp"><i></i>Всегда напрямую</label><span class="fn">direct.list</span></div>
-<textarea id="l-isp" name="content" rows="10" spellcheck="false" autocapitalize="off">$(cat "$LISTS/direct.list" 2>/dev/null | esc)</textarea>
+<textarea id="l-isp" name="content" rows="5" spellcheck="false" autocapitalize="off">$(cat "$LISTS/direct.list" 2>/dev/null | esc)</textarea>
 <button class="pri">Сохранить и применить</button></form>
 <form method="post" class="list vpn"><input type="hidden" name="action" value="save_list"><input type="hidden" name="list" value="vpn">
 <div class="lh"><label class="tag" for="l-vpn"><i></i>Всегда через VPN</label><span class="fn">vpn.list</span></div>
-<textarea id="l-vpn" name="content" rows="10" spellcheck="false" autocapitalize="off">$(cat "$LISTS/vpn.list" 2>/dev/null | esc)</textarea>
+<textarea id="l-vpn" name="content" rows="5" spellcheck="false" autocapitalize="off">$(cat "$LISTS/vpn.list" 2>/dev/null | esc)</textarea>
 $(if [ -s "$DIR/vpn.missing" ]; then printf '<details><summary>Для некоторых записей пока нет IPv4-маршрута</summary><pre>'; esc < "$DIR/vpn.missing"; printf '</pre><p>Проверьте запись и нажмите «Сохранить и применить». До получения адресов для неё действует обычный маршрут устройства.</p></details>'; fi)
 <button class="pri">Сохранить и применить</button>
 <button name="add_google" value="1">Добавить сети Google для YouTube и применить</button>
@@ -692,24 +723,45 @@ log_source=/dev/null
 awk -v cursor="$(param log_end "$q")" -f "$DIR/journal.awk" "$log_source" || echo '<p class="journal-empty">Не удалось прочитать журнал.</p>'
 cat <<EOF
 </section>
-<div id="operation-status" class="operation-status" role="status" aria-live="polite" aria-atomic="true" hidden>
-<span class="rkn-spinner" aria-hidden="true">РКН</span>
-<span>Операция выполняется. Не закрывайте страницу.</span>
+<div role="status" aria-live="polite" aria-atomic="true">
+<div id="operation-status" class="operation-status" hidden>
+<svg class="rkn-spinner" width="52" height="52" viewBox="0 0 64 64" aria-hidden="true" focusable="false">
+<circle cx="32" cy="32" r="25" fill="#fff" stroke="#d32230" stroke-width="5.5"/>
+<text x="32" y="38" text-anchor="middle" font-family="Arial, sans-serif" font-size="17" font-weight="900" fill="#151619">РКН</text>
+<path d="M14.4 14.4 49.6 49.6" stroke="#d32230" stroke-width="4.5"/>
+<circle class="progress-arc" cx="32" cy="32" r="30.5" fill="none" stroke="var(--acc)" stroke-width="2.5" stroke-linecap="round" stroke-dasharray="42 150"/>
+</svg>
+<span>Роутер применяет команду…</span>
+</div>
 </div>
 <script>
 (function () {
     var status = document.getElementById('operation-status');
     if (!status) return;
-    document.querySelectorAll('form[method="post"]').forEach(function (form) {
-        form.addEventListener('submit', function () {
-            status.hidden = false;
-            document.body.setAttribute('aria-busy', 'true');
-            var button = form.querySelector('button[type="submit"], button:not([type])');
-            if (button) button.disabled = true;
-        });
+    var pendingForm = null;
+    document.addEventListener('submit', function (event) {
+        var form = event.target;
+        if (event.defaultPrevented || form.method.toLowerCase() !== 'post') return;
+        if (pendingForm) {
+            event.preventDefault();
+            return;
+        }
+        pendingForm = form;
+        form.setAttribute('aria-busy', 'true');
+        status.hidden = false;
+    });
+    window.addEventListener('pageshow', function (event) {
+        if (!event.persisted) return;
+        if (pendingForm) pendingForm.removeAttribute('aria-busy');
+        pendingForm = null;
+        status.hidden = true;
     });
 })();
 </script>
-<footer>Скрипт: <code>/opt/razvilka/razvilka.sh</code> · настройки: <code>/opt/razvilka/razvilka.conf</code></footer>
+<footer class="project-footer">
+<div class="project-meta"><strong>Razvilka</strong> <span>${S_version:-версия недоступна}</span></div>
+<nav aria-label="Ссылки проекта"><a href="https://github.com/kubokot-tech/razvilka">GitHub</a><a href="https://github.com/kubokot-tech/razvilka/releases">Релизы</a></nav>
+<small>Скрипт <code>/opt/razvilka/razvilka.sh</code> · настройки <code>/opt/razvilka/razvilka.conf</code></small>
+</footer>
 </main></body></html>
 EOF

@@ -17,3 +17,9 @@
 .journal-pages a{display:inline-flex;align-items:center;min-height:40px;padding:0 5px;color:var(--acc)}
 .journal-empty{margin:0;color:var(--mut);font-size:14px}
 @media(max-width:540px){.journal-list .entry{grid-template-columns:minmax(0,1fr)}}
+
+.project-footer{display:flex;align-items:baseline;flex-wrap:wrap;gap:6px 20px;margin-top:24px;padding:14px 0;border-top:1px solid var(--line);color:var(--mut);font-size:13px}
+.project-meta{display:flex;align-items:baseline;gap:8px;margin-right:auto}
+.project-meta strong{color:var(--fg);font-size:15px}.project-meta span{font-variant-numeric:tabular-nums}
+.project-footer nav{display:flex;flex-wrap:wrap;gap:16px}.project-footer a{color:var(--acc);text-underline-offset:3px}
+.project-footer small{flex-basis:100%;font-size:12px;overflow-wrap:anywhere}

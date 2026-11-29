@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: git ls-files -z -- '*.sh' 'src/init/*' 'src/cron-*' | xargs -0 shellcheck --severity=error
+      - name: Test the checked-in installer and router scripts
+        run: tests/run.sh
+      - name: Verify a fresh build
+        run: |
+          ./build.sh
+          sh tests/monolith.sh
+          sh tests/dist.sh

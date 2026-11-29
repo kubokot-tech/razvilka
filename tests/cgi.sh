@@ -12,6 +12,7 @@ cat > "$T/fvpn.sh" <<'EOF'
 #!/bin/sh
 case "$1" in
     status-kv)
+        echo 'version=1.2.3-rc.1+fixture'
         [ -f "$RZ_TEST_DIR/disabled" ] && echo 'enabled=0' || echo 'enabled=1'; [ -f "$RZ_TEST_DIR/rule-off" ] && echo 'rule=0' || echo 'rule=1'; echo 'tunnel=1'; echo 'kill=0'; echo 'killtest=0'
         [ -f "$RZ_TEST_DIR/vpn2-enabled" ] && { echo 'vpn2_if=nwg1'; echo 'vpn2_tunnel=1'; }
         [ -f "$RZ_TEST_DIR/ipv6_block" ] && echo 'ipv6_blocked=1' || echo 'ipv6_blocked=0'
@@ -55,6 +56,7 @@ chmod +x "$T/dig.sh"
 export RZ_TEST_DIR="$T" RZ_TEST_FVPN="$T/fvpn.sh" RZ_TEST_LOG=/dev/null RZ_TEST_DIG="$T/dig.sh"
 cat > "$T/flock.sh" <<'EOF'
 #!/bin/sh
+echo "$*" > "$RZ_TEST_DIR/flock.args"
 [ ! -e "$RZ_TEST_DIR/writer-locked" ]
 EOF
 chmod +x "$T/flock.sh"
@@ -216,7 +218,7 @@ mobile_status_link_keeps_its_label() {
     set -e
     get_page mobile-status.out
     awk 'index($0, ".top .ref span{display:none}") { found=1 } END { exit found }' "$T/mobile-status.out"
-    awk 'index($0, ".top .refresh span{display:none}") { rule=1 } /<a class="ref refresh" href="\?">/ { link=1 } END { exit !(rule && link) }' "$T/mobile-status.out"
+    awk 'index($0, ".top .refresh span{display:none}") { rule=1 } /<a class="ref refresh" href="\?" aria-label="Обновить страницу">/ { link=1 } END { exit !(rule && link) }' "$T/mobile-status.out"
 }
 admin_lookup_precedes_management_and_settings() {
     set -e
@@ -412,7 +414,7 @@ disabled_scheme_hides_killtest() {
     touch "$T/disabled"
     get_page disabled.out
     rm "$T/disabled"
-    grep -q 'value="start"' "$T/disabled.out"
+    awk '/<section class="hero /{hero=1} /<\/section>/{hero=0} hero && /value="start"/{found=1} END {exit !found}' "$T/disabled.out"
     awk '/value="killtest"/{found=1} END{exit found}' "$T/disabled.out"
 }
 
@@ -420,6 +422,7 @@ busy_writer_preserves_lists() {
     set -e
     touch "$T/writer-locked"
     post_page locked-list.out 'action=add_entry&list=vpn&entry=locked.example' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fxq -- '-w 30 9' "$T/flock.args"
     rm "$T/writer-locked"
     grep -q 'Location: ?msg=busy' "$T/locked-list.out"
     if [ -f "$T/lists/vpn.list" ]; then
@@ -429,6 +432,17 @@ busy_writer_preserves_lists() {
 
 run_test 'busy writer preserves saved settings' busy_writer_preserves_lists
 run_test 'disabled scheme hides kill switch test' disabled_scheme_hides_killtest
+footers_show_installed_version() {
+    set -e
+    get_page footer-admin.out
+    get_status footer-public.out
+    for page in "$T/footer-admin.out" "$T/footer-public.out"; do
+        grep -qF '<footer class="project-footer">' "$page"
+        grep -qF '<span>1.2.3-rc.1+fixture</span>' "$page"
+        grep -qF 'href="https://github.com/kubokot-tech/razvilka">GitHub</a>' "$page"
+    done
+}
+
 panel_actions_wait_for_lock() {
     set -e
     rm -f "$T/busy-start"
@@ -438,11 +452,12 @@ panel_actions_wait_for_lock() {
 
 operation_progress_is_accessible_and_prevents_double_submit() {
     set -e
+    echo '192.168.1.60|vpn-list|primary|TV' > "$T/devices.conf"
     get_page progress.out
     awk 'index($0, "id=\"operation-status\"") {status=1} index($0, "role=\"status\" aria-live=\"polite\"") {live=1} index($0, " hidden>") {hidden=1} END{exit !(status&&live&&hidden)}' "$T/progress.out"
-    awk 'index($0, "<span class=\"rkn-spinner\" aria-hidden=\"true\">РКН</span>") {found=1} END{exit !found}' "$T/progress.out"
-    awk 'index($0, ".rkn-spinner::after") {found=1} END{exit !found}' "$T/progress.out"
-    awk 'index($0, "addEventListener") && index($0, "submit") {listener=1} index($0, "status.hidden = false") {shown=1} index($0, "button.disabled = true") {disabled=1} index($0, "prefers-reduced-motion:reduce") {reduced=1} END{exit !(listener&&shown&&disabled&&reduced)}' "$T/progress.out"
+    grep -Fq 'class="rkn-spinner"' "$T/progress.out"
+    grep -Fq '>РКН</text>' "$T/progress.out"
+    sh "$ROOT/tests/panel-browser.sh" "$T/progress.out" "$T"
 }
 
 run_test 'GET sets a strict HttpOnly CSRF cookie' get_sets_csrf_cookie
@@ -474,6 +489,7 @@ run_test 'public journal pages contain only approved events' public_journal_page
 run_test 'log download requires login and preserves every byte' log_download_returns_retained_file
 run_test 'neighbor option populates device form' neighbor_option_populates_device_form
 run_test 'traffic cards show formatted bytes' traffic_cards_show_formatted_bytes
+run_test 'both footers show the installed version and GitHub link' footers_show_installed_version
 run_test 'panel actions wait for lock' panel_actions_wait_for_lock
 run_test 'operation progress is accessible and prevents double submit' operation_progress_is_accessible_and_prevents_double_submit
 [ "$FAILURES" -eq 0 ]

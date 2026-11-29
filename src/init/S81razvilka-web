@@ -2,19 +2,40 @@
 # Отдельный экземпляр lighttpd для панели и заглушки.
 PIDF=/opt/var/run/razvilka-web.pid
 CONF=/opt/razvilka/lighttpd.conf
+LAN_CONF=/opt/var/run/razvilka-web-lan.conf
 running() {
     [ -r "$PIDF" ] || return 1
     pid=$(cat "$PIDF")
     case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
-    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = lighttpd ] &&
-        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -qxF "$CONF"
+    [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = lighttpd ] || return 1
+    for active_conf in "$CONF" "$LAN_CONF"; do
+        tr '\000' '\n' < "/proc/$pid/cmdline" | grep -qxF "$active_conf" && return 0
+    done
+    return 1
 }
 case "$1" in
     start)
-        /opt/razvilka/razvilka.sh alias-on || echo 'Не удалось применить alias; панель запускается по LAN-адресу' >&2
+        alias_ready=0
+        /opt/razvilka/razvilka.sh alias-on && alias_ready=1
         unset LOCK_HELD
         exec 9>&-
-        running || /opt/sbin/lighttpd -f "$CONF"
+        retry=0
+        if running; then
+            [ "$active_conf" = "$LAN_CONF" ] && [ "$alias_ready" = 1 ] && [ ! -f "$LAN_CONF.retry-failed" ] || exit 0
+            "$0" stop || exit 1
+            retry=1
+        else
+            rm -f "$LAN_CONF.retry-failed" || exit 1
+        fi
+        /opt/sbin/lighttpd -f "$CONF" && exit 0
+        # Если alias ещё не поднялся, оставляем авторизованную панель на основном LAN-сокете.
+        [ "$alias_ready" = 0 ] || [ "$retry" = 1 ] || exit 1
+        grep -q '^#ALIAS_BEGIN' "$CONF" && grep -q '^#ALIAS_END' "$CONF" || exit 1
+        sed '/^#ALIAS_BEGIN/,/^#ALIAS_END/d' "$CONF" > "$LAN_CONF" || exit 1
+        /opt/sbin/lighttpd -f "$LAN_CONF" || exit 1
+        # При занятом порте alias не перезапускаем рабочую LAN-панель каждую минуту.
+        if [ "$retry" = 1 ]; then touch "$LAN_CONF.retry-failed" || exit 1; fi
+        echo 'Панель доступна по основному LAN-адресу. Дополнительный адрес не подключён.' >&2
         ;;
     stop)
         if running; then
@@ -25,7 +46,7 @@ case "$1" in
                 sleep 1; count=$((count + 1))
             done
         fi
-        rm -f "$PIDF" ;;
+        rm -f "$PIDF" "$LAN_CONF" "$LAN_CONF.retry-failed" ;;
     restart) "$0" stop && "$0" start ;;
     status) if running; then echo "работает"; else echo "остановлен"; exit 1; fi ;;
     *) echo "usage: $0 start|stop|restart|status" >&2; exit 1 ;;

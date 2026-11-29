@@ -13,7 +13,8 @@ base64 "$decode" < "$T/base64" > "$T/payload.tar.gz"
 tar xzf "$T/payload.tar.gz" -C "$T/src"
 diff -ru src "$T/src"
 version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$dist")
-case "$version" in ''|*[!a-zA-Z0-9._-]*) exit 1 ;; esac
+[ "$version" = "$(cat VERSION)" ]
+[ "$(sh "$T/src/razvilka.sh" --version)" = "Razvilka $version" ]
 sed "s/@VERSION@/$version/g" setup.sh > "$T/expected"
 awk '
     /^payload\(\) \{ cat <<\047__RAZVILKA_PAYLOAD__\047$/ {p=1; print "@PAYLOAD@"; next}

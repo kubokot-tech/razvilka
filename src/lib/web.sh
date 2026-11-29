@@ -2,7 +2,7 @@
 # ---------- сторож ----------
 
 # отдельный адрес в домашней сети для http://razvilka.lan (на 80-м порту роутера живёт веб Keenetic)
-alias_on() { [ -n "$ALIAS_IP" ] || return 0; ip -4 addr show br0 | grep -q " $ALIAS_IP/" || ip addr add "$ALIAS_IP/32" dev br0 2>/dev/null; return 0; }
+alias_on() { [ -z "$ALIAS_IP" ] || ip -4 addr show br0 | grep -Fq " $ALIAS_IP/" || ip addr add "$ALIAS_IP/32" dev br0; }
 alias_off() { [ -n "$ALIAS_IP" ] && ip addr del "$ALIAS_IP/32" dev br0 2>/dev/null; return 0; }
 
 # когда туннель последний раз сменил состояние (для страницы статуса): «1|0 <epoch>»
@@ -195,6 +195,7 @@ doctor() {
 }
 
 status_kv() {
+    printf 'version=%s\n' "$RAZVILKA_VERSION"
     echo "enabled=$(scheme_running && echo 1 || echo 0)"
     echo "rule=$(rule_is_on && echo 1 || echo 0)"
     echo "tunnel=$(tunnel_ok && echo 1 || echo 0)"

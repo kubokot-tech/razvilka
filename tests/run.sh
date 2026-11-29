@@ -8,6 +8,7 @@ done
 bash tests/routing.sh
 bash tests/cgi.sh
 sh tests/backup.sh
+sh tests/web-init.sh
 bash tests/installer.sh
 sh tests/dist.sh
 echo 'All tests passed'

@@ -2,13 +2,25 @@
 # Собирает монолит и самодостаточный установщик dist/razvilka-setup.sh.
 set -eu
 cd "$(dirname "$0")"
-VERSION=${VERSION:-$(date +%Y.%m.%d-%H%M)}
-case "$VERSION" in ''|*[!a-zA-Z0-9._-]*) echo 'Недопустимая VERSION' >&2; exit 1 ;; esac
+# Stable version, optional SemVer prerelease and build identifiers.
+LC_ALL=C awk '
+    NR != 1 || $0 !~ /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$/ { invalid=1 }
+    {
+        pre=$0; sub(/\+.*/, "", pre)
+        if (sub(/^[0-9.]+-/, "", pre)) {
+            n=split(pre, ids, /\./)
+            for (i=1; i<=n; i++) if (ids[i] ~ /^0[0-9]+$/) invalid=1
+        }
+    }
+    END { exit (invalid || NR != 1) }
+' VERSION || { echo 'VERSION должна содержать одну версию SemVer без префикса v' >&2; exit 1; }
+VERSION=$(cat VERSION)
 mkdir -p dist
 tmp=$(mktemp -d dist/.build.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cat src/lib/core.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/razvilka.sh"
+cat src/lib/core.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/modules.sh"
+sed "s/@VERSION@/$VERSION/g" "$tmp/modules.sh" > "$tmp/razvilka.sh"
 for f in setup.sh install.sh src/lib/*.sh "$tmp/razvilka.sh" src/www/*.sh src/init/* src/cron-*; do sh -n "$f"; done
 cp -R src "$tmp/src"
 cp "$tmp/razvilka.sh" "$tmp/src/razvilka.sh"

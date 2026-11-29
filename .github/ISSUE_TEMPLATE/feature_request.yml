@@ -1,0 +1,17 @@
+name: Предложить функцию
+description: Опишите задачу, которую хочется решить на роутере.
+body:
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Что вы хотите сделать
+      description: На каком устройстве и куда должен идти трафик?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Как это должно работать
+      description: Что приходится делать сейчас? Что должно измениться в панели или CLI?
+    validations:
+      required: true

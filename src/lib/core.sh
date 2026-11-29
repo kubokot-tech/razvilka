@@ -30,6 +30,12 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
+RAZVILKA_VERSION='@VERSION@'
+if [ "${1:-}" = --version ]; then
+    printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
+    exit 0
+fi
+
 export PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/sbin:/bin:/usr/sbin:/usr/bin HOME=/opt/root
 
 DIR=/opt/razvilka

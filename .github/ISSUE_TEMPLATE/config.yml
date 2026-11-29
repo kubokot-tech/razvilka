@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Вопросы по настройке
+    url: https://github.com/kubokot-tech/razvilka/discussions/categories/q-a
+    about: Спросите о настройке VPN, правилах для устройств или маршруте конкретного сайта.
+  - name: Сообщить об уязвимости приватно
+    url: https://github.com/kubokot-tech/razvilka/security/advisories/new
+    about: Отправьте описание напрямую сопровождающим проекта.

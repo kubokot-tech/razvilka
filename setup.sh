@@ -7,7 +7,7 @@
 #   sh razvilka-setup.sh status
 #
 # Одной строкой с GitHub:
-#   curl -fsSL https://raw.githubusercontent.com/kubokot-tech/razvilka/main/dist/razvilka-setup.sh | sh -s -- install
+#   curl -fsSL https://github.com/kubokot-tech/razvilka/releases/latest/download/razvilka-setup.sh | sh -s -- install
 #
 # Параметры install (всё определяется само; задавать — если автоопределение ошиблось):
 #   --vpn-if IF         основной VPN-интерфейс (opkgtun0, nwg0, ...)

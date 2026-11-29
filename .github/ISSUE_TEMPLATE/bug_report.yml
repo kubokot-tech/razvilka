@@ -1,0 +1,50 @@
+name: Сообщить об ошибке
+description: Установка, маршрутизация или панель работают неожиданно.
+body:
+  - type: input
+    id: router
+    attributes:
+      label: Модель роутера
+      placeholder: Например, Keenetic Giga KN-1011
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Версия KeeneticOS или NetcrazeOS
+    validations:
+      required: true
+  - type: input
+    id: entware
+    attributes:
+      label: Версия Entware
+      description: Если точная версия неизвестна, укажите версию opkg и архитектуру.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Версия Razvilka
+      description: Посмотрите внизу панели или выполните razvilka --version. При сбое установки укажите версию из первой строки установщика.
+    validations:
+      required: true
+  - type: input
+    id: vpn
+    attributes:
+      label: Тип VPN и имя интерфейса
+      placeholder: Например, WireGuard на nwg0
+    validations:
+      required: true
+  - type: textarea
+    id: symptoms
+    attributes:
+      label: Что произошло
+      description: Какие шаги вы выполнили, какой результат ожидали и что увидели?
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Лог установки или фрагмент журнала
+      description: Приложите строки вокруг ошибки. Уберите пароли, токены, приватные ключи и личные адреса.
+      render: text

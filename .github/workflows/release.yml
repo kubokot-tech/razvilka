@@ -1,0 +1,60 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and checksum the tagged version
+        run: |
+          version=$(cat VERSION)
+          test "$GITHUB_REF_NAME" = "v$version"
+          ./build.sh
+          sh tests/dist.sh
+          cd dist
+          sha256sum razvilka-setup.sh > razvilka-setup.sh.sha256
+          sha256sum -c razvilka-setup.sh.sha256
+      - name: Read the matching changelog section
+        run: |
+          awk -v heading="[$(cat VERSION)]" '
+            /^## / { selected=($2 == heading); if (selected) matches++; next }
+            /^\[[^]]+\]: / { selected=0 }
+            selected { print; if ($0 ~ /^- /) changes++ }
+            END { if (matches != 1 || !changes) exit 1 }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+      - name: Publish the release with both assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          notes="$RUNNER_TEMP/release-notes.md"
+          if draft=$(gh release view "$tag" --json isDraft --jq .isDraft); then
+            if [ "$draft" != true ]; then
+              echo "Release $tag is already published" >&2
+              exit 1
+            fi
+          else
+            flags=()
+            case "${tag%%+*}" in *-*) flags+=(--prerelease) ;; esac
+            gh release create "$tag" --verify-tag --draft "${flags[@]}" \
+              --title "Razvilka $tag" --notes-file "$notes"
+          fi
+          gh release upload "$tag" dist/razvilka-setup.sh dist/razvilka-setup.sh.sha256 --clobber
+          gh release edit "$tag" --draft=false --notes-file "$notes"

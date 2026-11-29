@@ -30,6 +30,12 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
+RAZVILKA_VERSION='1.0.0'
+if [ "${1:-}" = --version ]; then
+    printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
+    exit 0
+fi
+
 export PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/sbin:/bin:/usr/sbin:/usr/bin HOME=/opt/root
 
 DIR=/opt/razvilka
@@ -548,13 +554,14 @@ ai_refresh() {
 }
 ai_ok() {
     ai_is_on || return 1
-    ip rule show | grep -q "^$AI_PRIO:.*lookup $AI_TABLE" || return 1
+    rule_status "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || return 1
-    ip route show table $AI_TABLE | awk -v file="$AI_RESOLVED" '
-        BEGIN { while ((getline line < file) > 0) want[line]=1 }
-        $1 == "prohibit" { p=$2; sub(/\/32$/, "", p); have[p]=1 }
-        END { for (p in want) if (!(p in have)) exit 1 }
-    '
+    routes=$(table_routes "$AI_TABLE") || return 1
+    printf '%s\n' "$routes" | awk '
+        FILENAME == ARGV[1] { if (NF) { sub(/\/32$/, "", $1); want[$1]=1; required=1 }; next }
+        $1 == "prohibit" { sub(/\/32$/, "", $2); delete want[$2] }
+        END { if (!required) exit 1; for (p in want) exit 1 }
+    ' "$AI_RESOLVED" -
 }
 ai_apply() {
     ai_is_on || return 0
@@ -573,15 +580,17 @@ ai_apply() {
     rule_ensure $AI_PRIO $AI_TABLE || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
     flush_cache
     ai_ok || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
-    ip route show table $AI_TABLE | awk '$1 == "prohibit" {print $2; next} {print $1}' | sort -u > "$DIR/ai.routes.existing"
+    routes=$(table_routes "$AI_TABLE") || return 1
+    printf '%s\n' "$routes" | awk '
+        FILENAME == ARGV[1] { sub(/\/32$/, "", $1); keep[$1]=1; next }
+        NF { p=($1 == "prohibit" ? $2 : $1); sub(/\/32$/, "", p)
+             if (!(p in keep) && !seen[p]++) print p }
+    ' "$AI_RESOLVED" - > "$DIR/ai.routes.stale" || return 1
     while read -r p; do
         [ -n "$p" ] || continue
-        p=${p%/32}
-        if ! grep -qxF "$p" "$AI_RESOLVED"; then
-            ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
-            ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
-        fi
-    done < "$DIR/ai.routes.existing"
+        ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
+        ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
+    done < "$DIR/ai.routes.stale"
     flush_cache
 }
 ai_off() {
@@ -1231,7 +1240,7 @@ EOF
 # ---------- сторож ----------
 
 # отдельный адрес в домашней сети для http://razvilka.lan (на 80-м порту роутера живёт веб Keenetic)
-alias_on() { [ -n "$ALIAS_IP" ] || return 0; ip -4 addr show br0 | grep -q " $ALIAS_IP/" || ip addr add "$ALIAS_IP/32" dev br0 2>/dev/null; return 0; }
+alias_on() { [ -z "$ALIAS_IP" ] || ip -4 addr show br0 | grep -Fq " $ALIAS_IP/" || ip addr add "$ALIAS_IP/32" dev br0; }
 alias_off() { [ -n "$ALIAS_IP" ] && ip addr del "$ALIAS_IP/32" dev br0 2>/dev/null; return 0; }
 
 # когда туннель последний раз сменил состояние (для страницы статуса): «1|0 <epoch>»
@@ -1424,6 +1433,7 @@ doctor() {
 }
 
 status_kv() {
+    printf 'version=%s\n' "$RAZVILKA_VERSION"
     echo "enabled=$(scheme_running && echo 1 || echo 0)"
     echo "rule=$(rule_is_on && echo 1 || echo 0)"
     echo "tunnel=$(tunnel_ok && echo 1 || echo 0)"
@@ -1910,6 +1920,6 @@ case "$1" in
         tail -n 8 "$LOG" 2>/dev/null
         ;;
     *)
-        echo "usage: $0 start|stop|update|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
+        echo "usage: $0 --version|start|stop|update|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
         ;;
 esac

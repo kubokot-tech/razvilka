@@ -17,7 +17,7 @@ param() { printf '%s' "$2" | tr '&' '\n' | grep "^$1=" | head -1 | cut -d= -f2- 
 esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 fmt_bytes() { awk -v b="$1" 'BEGIN { if (b < 1000) printf "%d B", b; else if (b < 1000000) printf "%.1f КБ", b/1000; else if (b < 1000000000) printf "%.1f МБ", b/1000000; else printf "%.2f ГБ", b/1000000000 }'; }
 host=$(param host "${QUERY_STRING:-}" | tr -cd 'A-Za-z0-9.-' | head -c 253)
-eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
+eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_+-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
 
 # «3 ч 22 мин», «5 мин», «2 дн 3 ч»
 dur() {
@@ -104,7 +104,7 @@ input:focus,button:focus-visible,a:focus-visible{outline:3px solid var(--acc);ou
 .why{font-size:14px;margin:6px 0 0}.mut{color:var(--mut);font-size:13px}
 .help{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:14px}
 h2{font-size:14px;color:var(--mut);margin:18px 0 8px;font-weight:600;text-transform:uppercase;letter-spacing:.04em}
-footer{color:var(--mut);font-size:12px;margin-top:16px;text-align:center}
+
 @media (max-width:380px){.row{flex-direction:column}.row button{width:100%}}
 </style></head><body><main>
 <div class="top"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="36" height="36" aria-hidden="true" focusable="false"><defs><linearGradient id="rzv-mark-bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#6359f0"/><stop offset="1" stop-color="#3a2fc2"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="url(#rzv-mark-bg)"/><g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="6"><path d="M32 39 C32 29 19 28 19 15 M12.5 20.5 L19 14 L25.5 20.5" stroke="#4fd3b5"/><path d="M32 39 C32 29 45 28 45 15 M38.5 20.5 L45 14 L51.5 20.5" stroke="#cbbcff"/><path d="M32 53 V39" stroke="#fff"/></g><circle cx="32" cy="39" r="5.5" fill="#fff"/></svg><div><b>Razvilka</b><span>$status_caption</span></div></div>
@@ -189,4 +189,10 @@ echo '<section id="journal" aria-labelledby="journal-title"><h2 id="journal-titl
 log_source=/dev/null
 [ -f "$LOG" ] && [ ! -L "$LOG" ] && log_source=$LOG
 awk -v public_view=1 -v cursor="$log_end" -f "$DIR/journal.awk" "$log_source" || echo '<p class="journal-empty">Не удалось прочитать события.</p>'
-echo '</section><footer><a href="/admin">Панель управления</a> · <a href="/admin#journal">Полный журнал</a> · вход по паролю</footer></main></body></html>'
+cat <<EOF
+</section><footer class="project-footer">
+<div class="project-meta"><strong>Razvilka</strong> <span>${S_version:-версия недоступна}</span></div>
+<nav aria-label="Ссылки проекта"><a href="https://github.com/kubokot-tech/razvilka">GitHub</a><a href="https://github.com/kubokot-tech/razvilka/releases">Релизы</a></nav>
+<small><a href="/admin">Панель управления</a> · <a href="/admin#journal">Полный журнал</a> · вход по паролю</small>
+</footer></main></body></html>
+EOF
