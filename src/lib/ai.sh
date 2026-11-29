@@ -87,10 +87,11 @@ ai_ok() {
     ai_is_on || return 1
     ip rule show | grep -q "^$AI_PRIO:.*lookup $AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || return 1
-    while read -r p; do
-        p=${p%/32}
-        ip route show table $AI_TABLE | awk -v p="$p" '$1 == "prohibit" && $2 == p {found=1} END {exit !found}' || return 1
-    done < "$AI_RESOLVED"
+    ip route show table $AI_TABLE | awk -v file="$AI_RESOLVED" '
+        BEGIN { while ((getline line < file) > 0) want[line]=1 }
+        $1 == "prohibit" { p=$2; sub(/\/32$/, "", p); have[p]=1 }
+        END { for (p in want) if (!(p in have)) exit 1 }
+    '
 }
 ai_apply() {
     ai_is_on || return 0
