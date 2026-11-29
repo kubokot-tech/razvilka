@@ -334,7 +334,8 @@ button.danger:hover{background:var(--badb);border-color:var(--bad)}
 .actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
 .actions button{width:100%}
 .operation-status{position:fixed;inset-inline:16px;inset-block-end:16px;margin-inline:auto;max-width:380px;display:flex;align-items:center;gap:10px;padding:12px 16px;border-radius:14px;background:var(--card);border:1px solid var(--acc);box-shadow:var(--sh);z-index:20;font-size:14px}
-.operation-status[hidden]{display:none!important}.operation-spinner{appearance:none;width:18px;height:18px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--acc);animation:spin .9s linear infinite;flex:none}
+.operation-status[hidden]{display:none!important}.rkn-spinner{position:relative;display:inline-grid;place-content:center;width:24px;height:24px;border:2px solid currentColor;border-radius:50%;color:var(--acc);font:700 8px/1 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;animation:spin .9s linear infinite;flex:none}
+.rkn-spinner::after{content:"";position:absolute;width:150%;height:2px;background:currentColor;border-radius:2px;transform:rotate(-45deg)}
 @keyframes spin{to{transform:rotate(360deg)}}
 @media (prefers-reduced-motion:reduce){.operation-spinner{animation:none}}
 .seg{display:grid;grid-template-columns:1fr 1fr;gap:4px;padding:4px;border-radius:15px;background:var(--bg2);border:1px solid var(--line)}
@@ -692,7 +693,7 @@ awk -v cursor="$(param log_end "$q")" -f "$DIR/journal.awk" "$log_source" || ech
 cat <<EOF
 </section>
 <div id="operation-status" class="operation-status" role="status" aria-live="polite" aria-atomic="true" hidden>
-<progress class="operation-spinner" aria-label="Операция выполняется"></progress>
+<span class="rkn-spinner" aria-hidden="true">РКН</span>
 <span>Операция выполняется. Не закрывайте страницу.</span>
 </div>
 <script>
