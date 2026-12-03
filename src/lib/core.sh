@@ -281,7 +281,18 @@ build() {
     if [ "$down" != down ]; then
         [ -n "$wan_route" ] || { log "нет маршрута по умолчанию на $ISP_IF"; return 1; }
         ip link show "$VPN_IF" >/dev/null 2>&1 || { log "нет интерфейса $VPN_IF"; return 1; }
-        [ -n "$servers" ] || { log "не нашёл адрес VPN-сервера, задайте VPN_SERVERS_EXTRA"; return 1; }
+        if [ -z "$servers" ]; then
+            if [ -n "${RZ_INSTALL_STEP_LOG:-}" ]; then
+                log "не удалось определить IPv4-адрес VPN-сервера для $VPN_IF"
+                printf '%s\n' 'Повторите прежнюю команду установки, добавив --vpn-server IP_СЕРВЕРА.' \
+                    'Подставьте IPv4 без порта. Для WireGuard и AmneziaWG возьмите адрес из поля Endpoint.' \
+                    'Пример для установки из релиза на роутере:' \
+                    '  curl -fsSL https://github.com/kubokot-tech/razvilka/releases/latest/download/razvilka-setup.sh | sh -s -- install --vpn-server IP_СЕРВЕРА' >&2
+            else
+                log "не удалось определить IPv4-адрес VPN-сервера для $VPN_IF, задайте VPN_SERVERS_EXTRA"
+            fi
+            return 1
+        fi
         [ -s "$RU_LIST" ] || download || return 1
     fi
     # Обновляем активную таблицу без flush. Запасной prohibit сохраняется даже при ошибке batch.

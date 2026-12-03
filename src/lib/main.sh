@@ -1,4 +1,16 @@
 # shellcheck shell=sh
+# Установщику выводим только диагностику неудачных шагов текущего запуска.
+routing_step() {
+    routing_step_name=$1
+    shift
+    if [ -z "${RZ_INSTALL_STEP_LOG:-}" ]; then "$@"; return $?; fi
+    "$@" 2>"$RZ_INSTALL_STEP_LOG" && return 0
+    routing_step_rc=$?
+    printf '%s\n' "$routing_step_name" >&2
+    cat "$RZ_INSTALL_STEP_LOG" >&2
+    return "$routing_step_rc"
+}
+
 start_main() {
     start_rc=0
     mkdir -p "$DIR" "$LISTS" "$(dirname "$LOG")" || return 1
@@ -6,24 +18,31 @@ start_main() {
     touch "$ENABLED" || return 1
     echo 0 > "$FAILS"
     legacy_kill_off
-    guard_on || return 1
-    if [ "$(failmode)" != direct ] && ! rule_is_on; then kill_on || return 1; fi
-    ipv6_block_on || start_rc=1
-    [ -f "$DIR/stub/index.html" ] || make_stub || start_rc=1
-    build_force || start_rc=1
-    device_apply || start_rc=1
-    ai_refresh || start_rc=1; ai_apply || start_rc=1
+    routing_step 'не удалось добавить правила для локальных сетей' guard_on || return 1
+    if [ "$(failmode)" != direct ] && ! rule_is_on; then
+        routing_step 'не удалось включить kill switch' kill_on || return 1
+    fi
+    routing_step 'не удалось настроить блокировку IPv6' ipv6_block_on || start_rc=1
+    [ -f "$DIR/stub/index.html" ] || routing_step 'не удалось создать страницу заглушки' make_stub || start_rc=1
+    routing_step 'не удалось применить ручные списки' build_force || start_rc=1
+    routing_step 'не удалось применить правила устройств' device_apply || start_rc=1
+    routing_step 'не удалось обновить адреса AI-защиты' ai_refresh || start_rc=1
+    routing_step 'не удалось применить AI-защиту' ai_apply || start_rc=1
     if tunnel_ok; then
-        if [ -f "$KILL_FLAG" ]; then kill_off || return 1
-        else build || return 1; rule_on || return 1; fi
-        build_allow || start_rc=1
-        log "включено"
+        if [ -f "$KILL_FLAG" ]; then
+            routing_step 'не удалось восстановить маршруты после kill switch' kill_off || return 1
+        else
+            routing_step 'не удалось собрать основную таблицу маршрутов' build || return 1
+            routing_step 'не удалось включить правило основной таблицы' rule_on || return 1
+        fi
+        routing_step 'не удалось собрать исключения для kill switch' build_allow || start_rc=1
+        [ "$start_rc" != 0 ] || log "включено"
     elif [ "$(failmode)" != direct ]; then
-        kill_on || return 1
+        routing_step 'не удалось включить kill switch' kill_on || return 1
     else
-        kill_off direct || return 1
-        rule_off || return 1
-        log "включено, жду туннель (сторож достроит)"
+        routing_step 'не удалось выключить kill switch' kill_off direct || return 1
+        routing_step 'не удалось отключить правило основной таблицы' rule_off || return 1
+        [ "$start_rc" != 0 ] || log "включено, жду туннель (сторож достроит)"
     fi
     return "$start_rc"
 }
@@ -106,13 +125,15 @@ case "$1" in
         stop_main
         ;;
     update)
-        download || exit 1
+        routing_step 'не удалось загрузить список российских сетей' download || exit 1
         if scheme_running; then
-            if [ -f "$KILL_FLAG" ]; then kill_on || exit 1
-            elif tunnel_ok; then build && rule_on || exit 1
-            elif [ "$(failmode)" != direct ]; then kill_on || exit 1; fi
+            if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1
+            elif tunnel_ok; then
+                routing_step 'не удалось собрать основную таблицу маршрутов' build || exit 1
+                routing_step 'не удалось включить правило основной таблицы' rule_on || exit 1
+            elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1; fi
         fi
-        device_apply || exit 1
+        routing_step 'не удалось применить правила устройств' device_apply || exit 1
         ;;
     lists)
         rc=0

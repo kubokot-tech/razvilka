@@ -30,7 +30,7 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
-RAZVILKA_VERSION='1.0.1'
+RAZVILKA_VERSION='1.0.2'
 if [ "${1:-}" = --version ]; then
     printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
     exit 0
@@ -281,7 +281,18 @@ build() {
     if [ "$down" != down ]; then
         [ -n "$wan_route" ] || { log "нет маршрута по умолчанию на $ISP_IF"; return 1; }
         ip link show "$VPN_IF" >/dev/null 2>&1 || { log "нет интерфейса $VPN_IF"; return 1; }
-        [ -n "$servers" ] || { log "не нашёл адрес VPN-сервера, задайте VPN_SERVERS_EXTRA"; return 1; }
+        if [ -z "$servers" ]; then
+            if [ -n "${RZ_INSTALL_STEP_LOG:-}" ]; then
+                log "не удалось определить IPv4-адрес VPN-сервера для $VPN_IF"
+                printf '%s\n' 'Повторите прежнюю команду установки, добавив --vpn-server IP_СЕРВЕРА.' \
+                    'Подставьте IPv4 без порта. Для WireGuard и AmneziaWG возьмите адрес из поля Endpoint.' \
+                    'Пример для установки из релиза на роутере:' \
+                    '  curl -fsSL https://github.com/kubokot-tech/razvilka/releases/latest/download/razvilka-setup.sh | sh -s -- install --vpn-server IP_СЕРВЕРА' >&2
+            else
+                log "не удалось определить IPv4-адрес VPN-сервера для $VPN_IF, задайте VPN_SERVERS_EXTRA"
+            fi
+            return 1
+        fi
         [ -s "$RU_LIST" ] || download || return 1
     fi
     # Обновляем активную таблицу без flush. Запасной prohibit сохраняется даже при ошибке batch.
@@ -421,6 +432,7 @@ flush_flows() {
 # Общая блокировка CLI, панели и установщика. В .lockf лежат только PID и ключ
 # операции. Аргументы команд (в том числе пароли и адреса) сюда не попадают.
 log() (
+    [ -z "${RZ_INSTALL_STEP_LOG:-}" ] || printf '%s\n' "$*" >&2
     # Несколько пропущенных задач могут писать одновременно. Каталог остаётся
     # тем же при ротации журнала и не совпадает с файлом блокировки маршрутизации.
     rotate=0
@@ -1875,6 +1887,18 @@ restore_settings() (
     log 'backup: настройки восстановлены'
 )
 # shellcheck shell=sh
+# Установщику выводим только диагностику неудачных шагов текущего запуска.
+routing_step() {
+    routing_step_name=$1
+    shift
+    if [ -z "${RZ_INSTALL_STEP_LOG:-}" ]; then "$@"; return $?; fi
+    "$@" 2>"$RZ_INSTALL_STEP_LOG" && return 0
+    routing_step_rc=$?
+    printf '%s\n' "$routing_step_name" >&2
+    cat "$RZ_INSTALL_STEP_LOG" >&2
+    return "$routing_step_rc"
+}
+
 start_main() {
     start_rc=0
     mkdir -p "$DIR" "$LISTS" "$(dirname "$LOG")" || return 1
@@ -1882,24 +1906,31 @@ start_main() {
     touch "$ENABLED" || return 1
     echo 0 > "$FAILS"
     legacy_kill_off
-    guard_on || return 1
-    if [ "$(failmode)" != direct ] && ! rule_is_on; then kill_on || return 1; fi
-    ipv6_block_on || start_rc=1
-    [ -f "$DIR/stub/index.html" ] || make_stub || start_rc=1
-    build_force || start_rc=1
-    device_apply || start_rc=1
-    ai_refresh || start_rc=1; ai_apply || start_rc=1
+    routing_step 'не удалось добавить правила для локальных сетей' guard_on || return 1
+    if [ "$(failmode)" != direct ] && ! rule_is_on; then
+        routing_step 'не удалось включить kill switch' kill_on || return 1
+    fi
+    routing_step 'не удалось настроить блокировку IPv6' ipv6_block_on || start_rc=1
+    [ -f "$DIR/stub/index.html" ] || routing_step 'не удалось создать страницу заглушки' make_stub || start_rc=1
+    routing_step 'не удалось применить ручные списки' build_force || start_rc=1
+    routing_step 'не удалось применить правила устройств' device_apply || start_rc=1
+    routing_step 'не удалось обновить адреса AI-защиты' ai_refresh || start_rc=1
+    routing_step 'не удалось применить AI-защиту' ai_apply || start_rc=1
     if tunnel_ok; then
-        if [ -f "$KILL_FLAG" ]; then kill_off || return 1
-        else build || return 1; rule_on || return 1; fi
-        build_allow || start_rc=1
-        log "включено"
+        if [ -f "$KILL_FLAG" ]; then
+            routing_step 'не удалось восстановить маршруты после kill switch' kill_off || return 1
+        else
+            routing_step 'не удалось собрать основную таблицу маршрутов' build || return 1
+            routing_step 'не удалось включить правило основной таблицы' rule_on || return 1
+        fi
+        routing_step 'не удалось собрать исключения для kill switch' build_allow || start_rc=1
+        [ "$start_rc" != 0 ] || log "включено"
     elif [ "$(failmode)" != direct ]; then
-        kill_on || return 1
+        routing_step 'не удалось включить kill switch' kill_on || return 1
     else
-        kill_off direct || return 1
-        rule_off || return 1
-        log "включено, жду туннель (сторож достроит)"
+        routing_step 'не удалось выключить kill switch' kill_off direct || return 1
+        routing_step 'не удалось отключить правило основной таблицы' rule_off || return 1
+        [ "$start_rc" != 0 ] || log "включено, жду туннель (сторож достроит)"
     fi
     return "$start_rc"
 }
@@ -1982,13 +2013,15 @@ case "$1" in
         stop_main
         ;;
     update)
-        download || exit 1
+        routing_step 'не удалось загрузить список российских сетей' download || exit 1
         if scheme_running; then
-            if [ -f "$KILL_FLAG" ]; then kill_on || exit 1
-            elif tunnel_ok; then build && rule_on || exit 1
-            elif [ "$(failmode)" != direct ]; then kill_on || exit 1; fi
+            if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1
+            elif tunnel_ok; then
+                routing_step 'не удалось собрать основную таблицу маршрутов' build || exit 1
+                routing_step 'не удалось включить правило основной таблицы' rule_on || exit 1
+            elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1; fi
         fi
-        device_apply || exit 1
+        routing_step 'не удалось применить правила устройств' device_apply || exit 1
         ;;
     lists)
         rc=0

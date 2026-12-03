@@ -40,7 +40,8 @@ REPO_HOSTS="bin.entware.net"
 c_ok()   { printf '\033[1;32m✓\033[0m %s\n' "$*"; }
 c_info() { printf '\033[1;36m•\033[0m %s\n' "$*"; }
 c_warn() { printf '\033[1;33m!\033[0m %s\n' "$*"; }
-die()    { printf '\033[1;31m✗ %s\033[0m\n' "$*"; exit 1; }
+c_error() { printf '\033[1;31m✗ %s\033[0m\n' "$*"; }
+die()    { c_error "$@"; exit 1; }
 
 ACTION=${1:-install}; [ $# -gt 0 ] && shift
 VPN_IF= ; ISP_IF= ; VPN_SERVERS= ; VPN_RESTART= ; VPN_PROCESS= ; HOSTNAME_LAN= ; ALIAS_IP= ; WEB_PASS= ; WEB_PORT= ; STUB_PORT=
@@ -331,6 +332,15 @@ install_file() {
 run_router() { LOCK_HELD=1 "$DIR/razvilka.sh" "$@"; }
 run_web() { LOCK_HELD=1 /opt/etc/init.d/S81razvilka-web "$@" 8>&-; }
 
+install_router_step() {
+    install_error=$1
+    shift
+    RZ_INSTALL_STEP_LOG="$SRC/routing-step.log" run_router "$@" > "$SRC/routing-output" 2>&1 && return 0
+    c_error "$install_error ($1, код $?)" >&2
+    cat "$SRC/routing-output" >&2
+    exit 1
+}
+
 @LOCK_HELPERS@
 
 lock_setup() {
@@ -582,13 +592,17 @@ EOF
     fi
 
     if [ "$WAS_ENABLED" = 1 ]; then touch "$DIR/enabled"; else rm -f "$DIR/enabled"; fi || die 'не удалось сохранить состояние схемы'
-    run_router stub || die 'не удалось создать страницу заглушки'
-    [ -s "$DIR/ru.cidr" ] || { c_info "качаю список российских сетей"; run_router update >/dev/null 2>&1 || die 'не удалось загрузить список российских сетей'; }
+    install_router_step 'не удалось создать страницу заглушки' stub
+    if [ ! -s "$DIR/ru.cidr" ]; then
+        c_info "качаю список российских сетей"
+        install_router_step 'не удалось завершить обновление российских сетей и маршрутов' update
+    fi
     if [ "$WAS_ENABLED" = 1 ]; then
-        run_router start || die 'не удалось запустить маршрутизацию'
+        install_router_step 'не удалось запустить маршрутизацию' start
     else
-        run_router device-apply && run_router ai-apply || die 'не удалось применить политики'
-        if [ -f "$DIR/ipv6_block" ]; then run_router ipv6-block on || die 'не удалось применить IPv6-блокировку'; fi
+        install_router_step 'не удалось применить правила устройств' device-apply
+        install_router_step 'не удалось применить AI-защиту' ai-apply
+        if [ -f "$DIR/ipv6_block" ]; then install_router_step 'не удалось применить IPv6-блокировку' ipv6-block on; fi
     fi
     /opt/sbin/lighttpd -tt -f "$DIR/lighttpd.conf" > /opt/tmp/razvilka-lighttpd.log 2>&1 \
         || die "конфиг веб-сервера с ошибкой: $(head -3 /opt/tmp/razvilka-lighttpd.log | tr '\n' ' ')"

@@ -184,10 +184,43 @@ missing_wan_default() {
     echo 'default via 192.0.2.1 dev ppp01' > "$T/wan-defaults"
     touch "$T/vpn-present"
     echo direct > "$T/failmode"
-    source_router start
+    RZ_INSTALL_STEP_LOG="$T/step.log" source_router start
     [ "$RC" -ne 0 ]
     grep -Fq 'нет маршрута по умолчанию на ppp0' "$T/razvilka.log"
+    grep -Fq 'нет маршрута по умолчанию на ppp0' "$T/cli.err"
+    refute grep -Fq -- '--vpn-server' "$T/cli.err"
     refute grep -Eq 'dev ppp0|via 192\.0\.2\.1' "$T/routes1022" "$T/routes1020"
+}
+
+installer_vpn_endpoint_diagnostics() {
+    set -e
+    setup_router install-endpoint
+    export RZ_INSTALL_STEP_LOG="$T/step.log"
+    echo 'default dev lte_br0 scope link metric 1000' > "$T/wan-defaults"
+    printf '%s\n' 'ISP_IF=lte_br0' 'VPN_IF=nwg0' > "$T/razvilka.conf"
+    echo direct > "$T/failmode"
+    touch "$T/enabled" "$T/vpn-present"
+    # Успешная загрузка списка, после которой update строит первую таблицу.
+    curl() { awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$T/ru.new"; }
+    for cmd in update start; do
+        source_router "$cmd"
+        [ "$RC" -ne 0 ]
+        grep -Fq 'не удалось определить IPv4-адрес VPN-сервера для nwg0' "$T/cli.err"
+        grep -Fq 'sh -s -- install --vpn-server IP_СЕРВЕРА' "$T/cli.err"
+        refute grep -Fq 'список РФ обновлён' "$T/cli.err"
+    done
+    echo 'VPN_SERVERS_EXTRA=203.0.113.7' >> "$T/razvilka.conf"
+    source_router start
+    [ "$RC" -eq 0 ]
+    refute grep -Fq -- '--vpn-server' "$T/cli.err"
+    grep -Fxq '203.0.113.7 dev lte_br0' "$T/routes1022"
+    # Команда ip может завершиться без текста. Должно остаться название неудачного шага.
+    : > "$T/rules"
+    echo 'rule add to 10.0.0.0/8 table main priority 30018' > "$T/fail-rule-add"
+    source_router start
+    [ "$RC" -ne 0 ]
+    grep -Fq 'не удалось добавить правила для локальных сетей' "$T/cli.err"
+    refute grep -Fq -- '--vpn-server' "$T/cli.err"
 }
 
 kill_boot_without_vpn() {
@@ -891,6 +924,7 @@ run_test() {
 run_test 'strict kill is fail-closed at boot without a VPN interface' kill_boot_without_vpn
 run_test 'PPPoE WAN routes work on start, reconnect, VPN failure and recovery' pppoe_routing
 run_test 'missing WAN default is distinct from an on-link default' missing_wan_default
+run_test 'installer explains missing VPN endpoint during update and start' installer_vpn_endpoint_diagnostics
 run_test 'strict mode removes soft exceptions and repeated checks preserve sessions' kill_mode_transition
 run_test 'service restart and boot preserve routing and IPv6 preferences' init_preserves_preferences
 run_test 'disabled scheme rejects a kill test' disabled_killtest_leaves_routing_off

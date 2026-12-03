@@ -33,14 +33,22 @@ STUB
 chmod +x "$bin/"* "$T/opt/sbin/lighttpd"
 cat > "$T/package/razvilka.sh" <<'STUB'
 #!/bin/sh
-# new-runtime
+new_runtime=1
 d=$T/opt/razvilka
 case "$1" in
-    start) [ ! -f "$T/fail-start" ] || exit 1; touch "$d/enabled" ;;
+    start)
+        if [ "$new_runtime" = 1 ] && [ -f "$T/fail-start" ]; then
+            [ -n "${RZ_INSTALL_STEP_LOG:-}" ] || exit 1
+            echo 'RTNETLINK answers: Operation not supported' >&2
+            exit 23
+        fi
+        touch "$d/enabled" ;;
     stop) rm -f "$d/enabled" ;;
     status-kv) echo 'rule=1' ;;
     stub) grep -Eq '^[0-9]+ install$' "$d/.lockf" || exit 1; echo stub > "$d/stub/index.html" ;;
-    update) echo '192.0.2.0/24' > "$d/ru.cidr" ;;
+    update)
+        if [ -f "$T/fail-update" ]; then echo 'ошибка при построении маршрутов' >&2; exit 1; fi
+        echo '192.0.2.0/24' > "$d/ru.cidr" ;;
 esac
 exit 0
 STUB
@@ -81,15 +89,26 @@ grep -Fq 'eth0 (шлюз 192.0.2.1)' "$T/reinstall.out"
 grep -qx 'HOSTNAME_LAN=""' "$router/razvilka.conf"
 grep -qx 'LAN_IF="br+"' "$router/razvilka.conf"
 cp "$router/razvilka.conf" "$T/old.conf"
-sed -e '/# new-runtime/d' -e 's/\[ ! -f "$T\/fail-start" \] || exit 1; //' "$router/razvilka.sh" > "$T/old.sh"
+sed 's/^new_runtime=1$/new_runtime=0/' "$router/razvilka.sh" > "$T/old.sh"
 cp "$T/old.sh" "$router/razvilka.sh"
 touch "$T/fail-start"
+echo 'старая ошибка VPN-сервера: повторите с --vpn-server' >> "$T/opt/var/log/razvilka.log"
 if install_router --web-port 99 > "$T/failure.out" 2>&1; then echo 'Failed upgrade reported success' >&2; exit 1; fi
+grep -Fq 'не удалось запустить маршрутизацию (start, код 23)' "$T/failure.out"
+awk '/RTNETLINK answers: Operation not supported/{cause=NR} /установка прервана/{rollback=NR} END{exit !(cause && rollback>cause)}' "$T/failure.out"
+if grep -Fq -- '--vpn-server' "$T/failure.out"; then exit 1; fi
 cmp "$T/old.sh" "$router/razvilka.sh"
 cmp "$T/old.conf" "$router/razvilka.conf"
 [ -f "$router/enabled" ]
 [ ! -e "$router/ipv6_block" ]
 grep -qx history "$router/backups/previous.tar.gz"
+mv "$router/ru.cidr" "$T/saved.cidr"
+touch "$T/fail-update"
+if install_router > "$T/update.out" 2>&1; then exit 1; fi
+grep -Fq 'ошибка при построении маршрутов' "$T/update.out"
+grep -Fq '(update, код 1)' "$T/update.out"
+rm "$T/fail-update"
+mv "$T/saved.cidr" "$router/ru.cidr"
 # Сбой до остановки старого сервиса тоже не должен менять файлы.
 rm "$T/fail-start" "$T/package/www/backup.sh"
 if install_router > "$T/missing.out" 2>&1; then echo 'Incomplete payload was accepted' >&2; exit 1; fi
@@ -99,7 +118,8 @@ cmp "$T/old.conf" "$router/razvilka.conf"
 cp "$ROOT/src/www/backup.sh" "$T/package/www/backup.sh"
 mkdir -p "$T/opt/Bird4Static/lists"
 echo example.org > "$T/opt/Bird4Static/lists/user-vpn.list"
-install_router > "$T/bird-migration.out"
+install_router --vpn-server 203.0.113.7 > "$T/bird-migration.out"
+grep -Fxq 'VPN_SERVERS_EXTRA="203.0.113.7"' "$router/razvilka.conf"
 grep -qx example.org "$router/lists/vpn.list"
 [ ! -d "$T/opt/Bird4Static" ]
 grep -qx unrelated "$T/opt/etc/bird.conf"
