@@ -3,7 +3,7 @@ set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d "${TMPDIR:-/tmp}/razvilka-cgi.XXXXXX") || exit 1
 mkdir -p "$T/lists"
-cp "$ROOT/src/lib/journal.awk" "$T/journal.awk"
+cp "$ROOT/src/lib/journal.awk" "$ROOT/src/lib/lock.sh" "$T/"
 trap 'rm -rf "$T"' EXIT INT TERM
 FAILURES=0
 TOKEN=testtoken123
@@ -21,7 +21,7 @@ case "$1" in
         [ -f "$RZ_TEST_DIR/ai_protect" ] && { echo 'ai_protect=1'; echo 'ai_active=1'; } || { echo 'ai_protect=0'; echo 'ai_active=0'; }
         echo "now=$(date +%s)"
         ;;
-    start) [ -f "$RZ_TEST_DIR/busy-start" ] && exit 2; echo "start-wait=${LOCK_WAIT:-0}" >> "$RZ_TEST_DIR/actions"; echo start >> "$RZ_TEST_DIR/actions" ;;
+    start) [ ! -f "$RZ_TEST_DIR/busy-start" ] || { echo lists; exit 2; }; echo "start-wait=${LOCK_WAIT:-0}" >> "$RZ_TEST_DIR/actions"; echo start >> "$RZ_TEST_DIR/actions" ;;
     killtest) [ -f "$RZ_TEST_DIR/fail-kill" ] && exit 1; echo killtest >> "$RZ_TEST_DIR/actions" ;;
     lists) [ -f "$RZ_TEST_DIR/busy-lists" ] && exit 2; echo lists >> "$RZ_TEST_DIR/actions" ;;
     ai-on) [ -f "$RZ_TEST_DIR/busy-ai" ] && exit 2; echo ai-on >> "$RZ_TEST_DIR/actions"; touch "$RZ_TEST_DIR/ai_protect" ;;
@@ -139,7 +139,7 @@ failed_actions_show_busy_or_error() {
     set -e
     : > "$T/busy-start"
     post_page busy.out 'action=start' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
-    awk '/Location: \?msg=busy/{found=1} END{exit !found}' "$T/busy.out"
+    grep -Fq 'Location: ?msg=busy&skipped=start&owner=lists' "$T/busy.out"
     awk '/Location: \?msg=started/{found=1} END{exit found}' "$T/busy.out"
     : > "$T/fail-kill"
     post_page failed.out 'action=killtest' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
@@ -189,7 +189,7 @@ list_busy_preserves_context() {
     set -e
     : > "$T/busy-lists"
     post_page list-busy.out 'action=add_entry&list=vpn&entry=chatgpt.com&host=chatgpt.com' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
-    awk '/Location: \?msg=apply_busy&host=chatgpt.com#check/{found=1} END{exit !found}' "$T/list-busy.out"
+    awk '/Location: \?msg=apply_busy&skipped=lists&owner=unknown&host=chatgpt.com#check/{found=1} END{exit !found}' "$T/list-busy.out"
     awk '/^chatgpt.com/{found=1} END{exit !found}' "$T/lists/vpn.list"
 }
 mobile_headers_stay_in_accessibility_tree() {
@@ -379,7 +379,9 @@ log_download_returns_retained_file() {
     grep -q '^Status: 403' "$T/denied-log.out"
     REMOTE_USER=admin REQUEST_METHOD=POST sh "$ROOT/src/www/log.sh" > "$T/post-log.out"
     grep -q '^Status: 405' "$T/post-log.out"
-    REMOTE_USER=admin REQUEST_METHOD=GET sh "$ROOT/src/www/log.sh" > "$T/full-log.out"
+    REMOTE_USER=admin REQUEST_METHOD=GET PATH=/no-cgi-path /bin/sh "$ROOT/src/www/log.sh" </dev/null > "$T/full-log.out"
+    bytes=$(wc -c < "$RZ_TEST_LOG")
+    tr -d '\r' < "$T/full-log.out" | grep -Fxq "Content-Length: $((bytes))"
     grep -q '^Content-Disposition: attachment; filename="razvilka.log"' "$T/full-log.out"
     grep -q '^Cache-Control: no-store' "$T/full-log.out"
     # Skip exactly the headers, preserving all body bytes (including the last line).
@@ -388,6 +390,12 @@ log_download_returns_retained_file() {
     mv "$RZ_TEST_LOG" "$RZ_TEST_LOG.saved"
     REMOTE_USER=admin REQUEST_METHOD=GET sh "$ROOT/src/www/log.sh" > "$T/missing-log.out"
     grep -q '^Status: 404' "$T/missing-log.out"
+    : > "$RZ_TEST_LOG"
+    REMOTE_USER=admin REQUEST_METHOD=GET sh "$ROOT/src/www/log.sh" > "$T/empty-log.out"
+    grep -q '^Status: 404' "$T/empty-log.out"
+    grep -q 'Журнал пока пуст' "$T/empty-log.out"
+    if grep -q 'Content-Disposition:' "$T/empty-log.out"; then return 1; fi
+    rm "$RZ_TEST_LOG"
     ln -s "$RZ_TEST_LOG.saved" "$RZ_TEST_LOG"
     REMOTE_USER=admin REQUEST_METHOD=GET sh "$ROOT/src/www/log.sh" > "$T/symlink-log.out"
     grep -q '^Status: 404' "$T/symlink-log.out"
@@ -420,11 +428,21 @@ disabled_scheme_hides_killtest() {
 
 busy_writer_preserves_lists() {
     set -e
+    export RZ_TEST_LOG="$T/busy.log"
+    printf '%s lists\n' "$$" > "$T/.lockf"
     touch "$T/writer-locked"
     post_page locked-list.out 'action=add_entry&list=vpn&entry=locked.example' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
     grep -Fxq -- '-w 30 9' "$T/flock.args"
     rm "$T/writer-locked"
-    grep -q 'Location: ?msg=busy' "$T/locked-list.out"
+    grep -Fq 'Location: ?msg=busy&skipped=add_entry&owner=lists' "$T/locked-list.out"
+    expected='Пропущена задача «добавление адреса в список». Выполняется «обновление ручных списков».'
+    grep -Fq "$expected" "$RZ_TEST_LOG"
+    : > "$T/.lockf"
+    get_page busy-detail.out 'msg=busy&skipped=add_entry&owner=lists'
+    grep -F 'class="msg"' "$T/busy-detail.out" | grep -Fq "$expected"
+    grep -F 'entry warn' "$T/busy-detail.out" | grep -Fq "$expected"
+    get_status public-busy.out
+    if grep -Fq "$expected" "$T/public-busy.out"; then return 1; fi
     if [ -f "$T/lists/vpn.list" ]; then
         awk '/locked.example/{found=1} END{exit found}' "$T/lists/vpn.list"
     fi

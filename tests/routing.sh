@@ -86,7 +86,7 @@ curl() {
     if [ -n "$out" ]; then echo '{"prefixes":[{"ipv4Prefix":"198.51.100.7/32"}]}' > "$out"; else echo '{"prefixes":[{"ipv4Prefix":"198.51.100.7/32"}]}'; fi
 }
 conntrack() { echo "$*" >> "$T/conntrack.calls"; }
-flock() { [ ! -f "$T/flock-busy" ]; }
+flock() { [ "$1" = -x ] || [ ! -f "$T/flock-busy" ]; }
 netstat() { echo 'tcp 0 0 192.168.1.1:98 0.0.0.0:* LISTEN'; }
 iptables() { case "$*" in *" -C "*) return 1 ;; *) return 0 ;; esac; }
 ip6tables() {
@@ -297,10 +297,136 @@ foreign_rule_is_not_accepted_or_deleted() {
 active_lock_rejects_second_writer() {
     set -e
     setup_router locked
-    : > "$T/.lock"; : > "$T/flock-busy"
+    printf '%s lists\n' "$$" > "$T/.lockf"; : > "$T/flock-busy"
     source_router ai-on
     [ "$RC" -eq 2 ]
     [ ! -f "$T/ai_protect" ]
+    grep -Fq 'Пропущена задача «включение AI-защиты». Выполняется «обновление ручных списков».' "$T/razvilka.log"
+    LOCK_REPLY=1 source_router watchdog
+    [ "$RC" = 2 ] && grep -Fxq lists "$T/cli.out"
+    printf '0 update\n' > "$T/.lockf"
+    source_router watchdog
+    [ "$RC" = 2 ]
+    tail -1 "$T/razvilka.log" | grep -Fq 'владелец неизвестен'
+    rm "$T/flock-busy"
+    source_router watchdog
+    [ "$RC" = 0 ] && [ ! -s "$T/.lockf" ]
+}
+
+cron_reports_skip_series() {
+    set -e
+    setup_router quiet-lock
+    printf '%s lists\n' "$$" > "$T/.lockf"
+    : > "$T/flock-busy"
+    first='Первый пропуск задачи «проверка VPN и маршрутов». Выполняется «обновление ручных списков».'
+    fifth='Задача «проверка VPN и маршрутов» пропустила пять запусков подряд. Выполняется «обновление ручных списков».'
+    resumed='Задача «проверка VPN и маршрутов» снова запущена. Пропусков подряд — 8.'
+    for attempt in 1 2 3 4 5 6 7 8; do
+        LOCK_QUIET_BUSY=1 source_router watchdog
+        [ "$RC" = 2 ]
+        grep -Fxq "$attempt" "$T/.lock-skips-watchdog"
+        if [ "$attempt" = 5 ]; then grep -Fxq "$fifth" "$T/cli.err"; else [ ! -s "$T/cli.err" ]; fi
+    done
+    cut -d ' ' -f 3- "$T/razvilka.log" > "$T/actual"
+    printf '%s\n' "$first" "$fifth" | cmp - "$T/actual"
+
+    LOCK_QUIET_BUSY=1 source_router alias-on
+    [ "$RC" = 2 ]
+    rm "$T/flock-busy"
+    source_router watchdog
+    [ "$RC" = 0 ] && [ ! -f "$T/.lock-skips-watchdog" ]
+    grep -Fxq 1 "$T/.lock-skips-alias-on"
+    tail -1 "$T/razvilka.log" | cut -d ' ' -f 3- | grep -Fxq "$resumed"
+    source_router watchdog
+    [ "$(wc -l < "$T/razvilka.log")" -eq 4 ]
+    LOCK_QUIET_BUSY=1 source_router alias-on
+    [ "$RC" = 0 ]
+    tail -1 "$T/razvilka.log" | grep -Fq '«проверка адреса веб-панели» снова запущена. Пропусков подряд — 1.'
+
+    : > "$T/flock-busy"
+    printf '%s lists\n' "$$" > "$T/.lockf"
+    LOCK_QUIET_BUSY=1 source_router watchdog
+    [ "$RC" = 2 ]
+    tail -1 "$T/razvilka.log" | cut -d ' ' -f 3- | grep -Fxq "$first"
+
+    awk -f "$ROOT/src/lib/journal.awk" "$T/razvilka.log" > "$T/journal.html"
+    grep -F 'class="entry info"' "$T/journal.html" | grep -Fq "$first"
+    grep -F 'class="entry warn"' "$T/journal.html" | grep -Fq "$fifth"
+    grep -F 'class="entry ok"' "$T/journal.html" | grep -Fq "$resumed"
+
+    # Счётчик предыдущей версии может остаться на роутере при обновлении.
+    printf '4\n' > "$T/.lock-skips-alias-on"
+    LOCK_QUIET_BUSY=1 source_router alias-on
+    [ "$RC" = 2 ]
+    grep -Fq '«проверка адреса веб-панели» пропустила пять запусков подряд' "$T/cli.err"
+    rm "$T/flock-busy"
+    source_router alias-on
+    [ "$RC" = 0 ]
+    tail -1 "$T/razvilka.log" | grep -Fq '«проверка адреса веб-панели» снова запущена. Пропусков подряд — 5.'
+}
+
+parallel_cron_skips() {
+    set -e
+    RZ_TEST_FLOCK=$(type -P flock) || { echo 'SKIP: system flock unavailable'; return 0; }
+    export RZ_TEST_FLOCK LOCK_QUIET_BUSY=1
+    setup_router parallel-lock
+    DIR=$T; LOG=$T/razvilka.log
+    . "$ROOT/src/lib/lock.sh"
+    exec 8>>"$DIR/.lockf"
+    lock_take lists 8
+    # Все процессы первой группы должны пропустить запуск. Во второй группе
+    # свободная блокировка переходит между конкурентами и закрывает серии.
+    skipped=0
+    for phase in busy free; do
+        if [ "$phase" = free ]; then lock_forget; exec 8>&-; fi
+        pids=()
+        for ((i=0; i<24; i++)); do
+            router alias-on 8>&- >/dev/null 2>"$T/err-$i" &
+            pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do
+            rc=0; wait "$pid" || rc=$?
+            case "$rc" in
+                0) [ "$phase" = free ] ;;
+                2) skipped=$((skipped + 1)) ;;
+                *) return 1 ;;
+            esac
+        done
+        if [ "$phase" = busy ]; then
+            [ "$skipped" = 24 ]
+            grep -Fxq 24 "$DIR/.lock-skips-alias-on"
+            [ "$(grep -c 'Первый пропуск' "$LOG")" = 1 ]
+            [ "$(grep -c 'пять запусков подряд' "$LOG")" = 1 ]
+            [ "$(wc -l < "$LOG")" -eq 2 ]
+        fi
+    done
+    router alias-on
+    [ ! -f "$DIR/.lock-skips-alias-on" ]
+    awk -v expected="$skipped" '/снова запущена/ {total += $NF; resumed++} /Первый пропуск/ {first++}
+        END {exit !(total==expected && first==resumed)}' "$LOG"
+}
+
+real_lock_identifies_owner() {
+    set -e
+    # В штатном Linux flock есть. На macOS он может быть установлен отдельно.
+    RZ_TEST_FLOCK=$(type -P flock) || { echo 'SKIP: system flock unavailable'; return 0; }
+    export RZ_TEST_FLOCK
+    setup_router live-lock
+    DIR=$T; LOG=$T/razvilka.log
+    . "$ROOT/src/lib/lock.sh"
+    exec 8>>"$DIR/.lockf"
+    lock_take lists 8
+    LOCK_REPLY=1 source_router watchdog
+    [ "$RC" = 2 ]
+    grep -Fxq lists "$T/cli.out"
+    grep -Fq 'Пропущена задача «проверка VPN и маршрутов». Выполняется «обновление ручных списков».' "$LOG"
+    LOCK_HELD=1 source_router alias-on
+    [ "$RC" = 0 ]
+    grep -Fxq "$$ lists" "$DIR/.lockf"
+    lock_forget
+    exec 8>&-
+    source_router watchdog
+    [ "$RC" = 0 ] && [ ! -s "$DIR/.lockf" ]
 }
 
 ai_routes_stay_closed_when_interface_disappears() {
@@ -772,6 +898,9 @@ run_test 'kill switch does not report success after ip-batch failure' kill_batch
 run_test 'watchdog logs confirmed VPN loss and recovery only once' watchdog_logs_tunnel_transitions_once
 run_test 'foreign ip rules are neither accepted nor deleted' foreign_rule_is_not_accepted_or_deleted
 run_test 'active lock rejects a second writer' active_lock_rejects_second_writer
+run_test 'cron reports the first skip, fifth warning and recovery for each task' cron_reports_skip_series
+run_test 'parallel cron skips are counted across lock handoffs' parallel_cron_skips
+run_test 'real flock reports the owner to the skipped CLI task' real_lock_identifies_owner
 run_test 'doctor reports health and rule conflicts' doctor_reports_health_and_conflicts
 run_test 'AI routes stay closed when the interface disappears' ai_routes_stay_closed_when_interface_disappears
 run_test 'per-device policies are independent and fail-closed' device_policies_are_independent_and_fail_closed

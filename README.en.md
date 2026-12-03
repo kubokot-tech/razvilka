@@ -25,13 +25,13 @@ curl -fsSL https://github.com/kubokot-tech/razvilka/releases/latest/download/raz
 To pin a release:
 
 ```sh
-curl -fsSL https://github.com/kubokot-tech/razvilka/releases/download/v1.0.0/razvilka-setup.sh | sh -s -- install
+curl -fsSL https://github.com/kubokot-tech/razvilka/releases/download/v1.0.1/razvilka-setup.sh | sh -s -- install
 ```
 
 From a Mac or Linux computer, you can build the tagged version and install it over SSH. The default Entware SSH port is 222.
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/kubokot-tech/razvilka
+git clone --branch v1.0.1 --depth 1 https://github.com/kubokot-tech/razvilka
 cd razvilka
 ./install.sh root@192.168.1.1
 ```

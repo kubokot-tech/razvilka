@@ -46,7 +46,7 @@ stop_main() {
 
 case "$1" in
     status|status-kv|lookup|why|presets|doctor|neighbors|netfilter|'') ;;
-    *) lock_acquire || exit $? ;;
+    *) lock_acquire "$1" || exit $? ;;
 esac
 
 case "$1" in

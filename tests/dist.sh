@@ -15,7 +15,7 @@ diff -ru src "$T/src"
 version=$(sed -n 's/^VERSION="\(.*\)"$/\1/p' "$dist")
 [ "$version" = "$(cat VERSION)" ]
 [ "$(sh "$T/src/razvilka.sh" --version)" = "Razvilka $version" ]
-sed "s/@VERSION@/$version/g" setup.sh > "$T/expected"
+sed "s/@VERSION@/$version/g" setup.sh | awk '/^@LOCK_HELPERS@$/ {while ((getline line < "src/lib/lock.sh") > 0) print line; next} {print}' > "$T/expected"
 awk '
     /^payload\(\) \{ cat <<\047__RAZVILKA_PAYLOAD__\047$/ {p=1; print "@PAYLOAD@"; next}
     p && /^__RAZVILKA_PAYLOAD__$/ {if ((getline) <= 0 || $0 != "}") exit 1; p=0; next}

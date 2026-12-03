@@ -12,12 +12,14 @@ sed -e 's/@LAN_IP@/192.168.1.1/g' -e 's/@ALIAS_IP@/192.168.1.254/g' \
     -e 's/@WEB_PORT@/98/g' -e 's/@STUB_PORT@/8081/g' src/lighttpd.conf > "$T/opt/razvilka/lighttpd.conf"
 cat > "$T/opt/razvilka/razvilka.sh" <<'ROUTER'
 #!/bin/sh
+echo "${LOCK_QUIET_BUSY:-0}" > "$T/alias-quiet"
 [ -f "$T/alias-up" ]
 ROUTER
 cat > "$T/opt/sbin/lighttpd" <<'WEB'
 #!/bin/sh
 set -eu
 [ -z "${LOCK_HELD:-}" ]
+[ -z "${LOCK_QUIET_BUSY:-}" ]
 if ( : >&9 ) 2>/dev/null; then exit 1; fi
 echo "$2" >> "$T/starts"
 if grep -q '^#ALIAS_BEGIN' "$2"; then
@@ -29,8 +31,9 @@ echo lighttpd > "$T/proc/42/comm"
 printf '%s\000' lighttpd -f "$2" > "$T/proc/42/cmdline"
 WEB
 chmod +x "$T/init" "$T/opt/razvilka/razvilka.sh" "$T/opt/sbin/lighttpd"
-LOCK_HELD=1 "$T/init" start 9>"$T/lock"
+LOCK_HELD=1 LOCK_QUIET_BUSY=1 "$T/init" start 9>"$T/lock"
 "$T/init" status >/dev/null
+grep -Fxq '1' "$T/alias-quiet"
 grep -Fq 'razvilka-web-lan.conf' "$T/starts"
 "$T/init" start
 [ "$(wc -l < "$T/starts")" -eq 2 ]

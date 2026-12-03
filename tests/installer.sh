@@ -9,8 +9,9 @@ router=$T/opt/razvilka
 bin=$T/opt/bin
 mkdir -p "$router" "$bin" "$T/opt/etc/init.d" "$T/opt/tmp" "$T/opt/sbin" "$T/opt/root" "$T/sys/class/net/tun0" "$T/sys/class/net/eth0" "$T/proc/net"
 touch "$T/proc/net/route"
+awk -v helper="$ROOT/src/lib/lock.sh" '/^@LOCK_HELPERS@$/ {while ((getline line < helper) > 0) print line; next} {print}' "$ROOT/setup.sh" |
 sed -e "s|/opt|$T/opt|g" -e "s|/sys/|$T/sys/|g" -e "s|/proc/|$T/proc/|g" \
-    -e 's|^@PAYLOAD@$|payload() { COPYFILE_DISABLE=1 tar czf - -C "$T/package" . \| base64; }|' "$ROOT/setup.sh" > "$T/setup.sh"
+    -e 's|^@PAYLOAD@$|payload() { COPYFILE_DISABLE=1 tar czf - -C "$T/package" . \| base64; }|' > "$T/setup.sh"
 cp -R "$ROOT/src" "$T/package"
 # Все команды, читающие или меняющие состояние роутера, работают только с этим каталогом.
 for cmd in id ip ip6tables ping ndmc flock nslookup sleep; do
@@ -38,7 +39,7 @@ case "$1" in
     start) [ ! -f "$T/fail-start" ] || exit 1; touch "$d/enabled" ;;
     stop) rm -f "$d/enabled" ;;
     status-kv) echo 'rule=1' ;;
-    stub) echo stub > "$d/stub/index.html" ;;
+    stub) grep -Eq '^[0-9]+ install$' "$d/.lockf" || exit 1; echo stub > "$d/stub/index.html" ;;
     update) echo '192.0.2.0/24' > "$d/ru.cidr" ;;
 esac
 exit 0
@@ -61,6 +62,8 @@ grep -Fxq 'ISP_IF="ppp0"' "$router/razvilka.conf"
 [ -f "$router/ipv6_block" ]
 [ -s "$router/lighttpd.conf.in" ]
 [ -x "$router/www/log.sh" ]
+[ ! -s "$router/.lockf" ]
+cmp "$ROOT/src/lib/lock.sh" "$router/lock.sh"
 cmp "$ROOT/src/lib/journal.awk" "$router/journal.awk"
 cmp "$ROOT/src/www/journal.css" "$router/www/journal.css"
 [ -f "$router/enabled" ]

@@ -117,17 +117,11 @@ RESOLVERS="1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112 208.67.222.22
 
 IPV4='^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'
 
-log() {
-    echo "$(date '+%F %T') $*" >> "$LOG"
-    # журнал не даём разрастись
-    [ "$(wc -c < "$LOG")" -gt 200000 ] && tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
-    return 0
-}
-
 LOCK_FILE=$DIR/.lockf
 LOCK_HELD=${LOCK_HELD:-0}
 lock_release() {
     [ "$LOCK_HELD" = 1 ] || return 0
+    lock_forget
     flock -u 9 2>/dev/null
     exec 9>&-
     LOCK_HELD=0
@@ -137,13 +131,12 @@ lock_acquire() {
     mkdir -p "$DIR" "$LISTS" "$(dirname "$LOG")"
     : >> "$LOCK_FILE" || { log 'не удалось открыть файл блокировки'; return 1; }
     exec 9>>"$LOCK_FILE"
-    rc=0
-    if [ "${LOCK_WAIT:-0}" -gt 0 ]; then flock -w "$LOCK_WAIT" 9 || rc=$?; else flock -n 9 || rc=$?; fi
-    if [ "$rc" -ne 0 ]; then
+    lock_take "$1" 9 || {
+        rc=$?
         exec 9>&-
-        log 'другая операция ещё выполняется, повторите позже'
-        return 2
-    fi
+        if [ "$rc" = 2 ] && [ "${LOCK_REPLY:-0}" = 1 ]; then printf '%s\n' "$lock_owner"; fi
+        return "$rc"
+    }
     LOCK_HELD=1
     trap 'lock_release' EXIT
     trap 'exit 1' HUP INT TERM

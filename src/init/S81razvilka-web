@@ -17,6 +17,7 @@ case "$1" in
     start)
         alias_ready=0
         /opt/razvilka/razvilka.sh alias-on && alias_ready=1
+        unset LOCK_QUIET_BUSY
         unset LOCK_HELD
         exec 9>&-
         retry=0

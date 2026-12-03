@@ -19,7 +19,7 @@ mkdir -p dist
 tmp=$(mktemp -d dist/.build.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cat src/lib/core.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/modules.sh"
+cat src/lib/core.sh src/lib/lock.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/modules.sh"
 sed "s/@VERSION@/$VERSION/g" "$tmp/modules.sh" > "$tmp/razvilka.sh"
 for f in setup.sh install.sh src/lib/*.sh "$tmp/razvilka.sh" src/www/*.sh src/init/* src/cron-*; do sh -n "$f"; done
 cp -R src "$tmp/src"
@@ -28,6 +28,7 @@ COPYFILE_DISABLE=1 tar czf "$tmp/payload.tar.gz" --no-xattrs -C "$tmp/src" .
 base64 < "$tmp/payload.tar.gz" > "$tmp/base64"
 fold -w 76 < "$tmp/base64" > "$tmp/wrapped"
 awk -v ver="$VERSION" -v data="$tmp/wrapped" '
+    /^@LOCK_HELPERS@$/ { while ((getline line < "src/lib/lock.sh") > 0) print line; next }
     /^@PAYLOAD@$/ { print "payload() { cat <<\047__RAZVILKA_PAYLOAD__\047"; while ((getline line < data) > 0) print line; print "__RAZVILKA_PAYLOAD__"; print "}"; next }
     { gsub(/@VERSION@/, ver); print }' setup.sh > "$tmp/installer"
 sh -n "$tmp/installer"

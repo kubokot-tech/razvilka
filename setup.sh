@@ -172,6 +172,8 @@ temp_routes_off() {
     TMP_ROUTES=
 }
 SRC=
+SETUP_LOCKED=0
+LOG=/opt/var/log/razvilka.log
 INSTALL_TRANSACTION=0
 RESTORE_UNINSTALL_PREFS=0
 installer_exit() {
@@ -186,6 +188,7 @@ installer_exit() {
     fi
     temp_routes_off
     [ -z "$SRC" ] || rm -rf "$SRC"
+    [ "$SETUP_LOCKED" = 0 ] || lock_forget
     exit "$result"
 }
 trap installer_exit EXIT
@@ -301,6 +304,7 @@ install_files() {
     install_file www/index.sh "$DIR/www/index.sh" 755
     install_file www/favicon.svg "$DIR/www/favicon.svg" 644
     install_file www/status.sh "$DIR/www/status.sh" 755
+    install_file lib/lock.sh "$DIR/lock.sh" 644
     install_file lib/journal.awk "$DIR/journal.awk" 644
     install_file www/journal.css "$DIR/www/journal.css" 644
     install_file www/log.sh "$DIR/www/log.sh" 755
@@ -327,10 +331,13 @@ install_file() {
 run_router() { LOCK_HELD=1 "$DIR/razvilka.sh" "$@"; }
 run_web() { LOCK_HELD=1 /opt/etc/init.d/S81razvilka-web "$@" 8>&-; }
 
+@LOCK_HELPERS@
+
 lock_setup() {
     mkdir -p "$DIR" || die 'не удалось создать каталог Razvilka'
     exec 8>>"$DIR/.lockf" || die 'не удалось открыть файл блокировки'
-    flock -n 8 || die 'другая операция ещё выполняется, повторите позже'
+    lock_take "$ACTION" 8 || exit 1
+    SETUP_LOCKED=1
 }
 rollback_install() {
     c_warn 'установка прервана; возвращаю прежние файлы и состояние'
@@ -661,10 +668,11 @@ do_uninstall() {
     [ "$(readlink /opt/bin/razvilka 2>/dev/null)" = "$DIR/razvilka.sh" ] && rm -f /opt/bin/razvilka
     if [ $PURGE = 1 ]; then
         rm -rf "$DIR" || die 'не удалось удалить файлы'
+        SETUP_LOCKED=0
         RESTORE_UNINSTALL_PREFS=0
         c_ok "удалено полностью"
     else
-        find "$DIR" -mindepth 1 -maxdepth 1 ! -name lists ! -name backups ! -name .lockf ! -name contact.txt ! -name web.users ! -name csrf.token ! -name devices.conf ! -name failmode ! -name kill-allow.presets ! -name razvilka.conf -exec rm -rf {} + || die 'не удалось удалить файлы программы'
+        find "$DIR" -mindepth 1 -maxdepth 1 ! -name lists ! -name backups ! -name .lockf ! -name .lock-skips.lock ! -name contact.txt ! -name web.users ! -name csrf.token ! -name devices.conf ! -name failmode ! -name kill-allow.presets ! -name razvilka.conf -exec rm -rf {} + || die 'не удалось удалить файлы программы'
         c_ok "удалено; списки и настройки оставлены в $DIR (полностью: uninstall --purge)"
     fi
     c_info "пакеты Entware (ip-full, iptables, lighttpd, ...) не удалялись"

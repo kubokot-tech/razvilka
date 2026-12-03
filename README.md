@@ -39,10 +39,10 @@ curl -fsSL --interface opkgtun0 https://github.com/kubokot-tech/razvilka/release
 
 ### Установить конкретную версию
 
-Например, для `v1.0.0` выполните на роутере:
+Например, для `v1.0.1` выполните на роутере:
 
 ```sh
-curl -fsSL https://github.com/kubokot-tech/razvilka/releases/download/v1.0.0/razvilka-setup.sh | sh -s -- install
+curl -fsSL https://github.com/kubokot-tech/razvilka/releases/download/v1.0.1/razvilka-setup.sh | sh -s -- install
 ```
 
 Для другого выпуска замените тег в URL. [Все релизы и контрольные суммы](https://github.com/kubokot-tech/razvilka/releases)
@@ -50,7 +50,7 @@ curl -fsSL https://github.com/kubokot-tech/razvilka/releases/download/v1.0.0/raz
 ### С компьютера (Mac/Linux)
 
 ```sh
-git clone --branch v1.0.0 --depth 1 https://github.com/kubokot-tech/razvilka && cd razvilka
+git clone --branch v1.0.1 --depth 1 https://github.com/kubokot-tech/razvilka && cd razvilka
 ./install.sh root@192.168.1.1                 # пароль root спросит один раз
 ```
 
@@ -227,7 +227,7 @@ razvilka restore /путь/к/архиву.tar.gz
 Если хотите сверить SHA256 перед запуском, скачайте оба файла одного выпуска в пустой каталог на роутере:
 
 ```sh
-base=https://github.com/kubokot-tech/razvilka/releases/download/v1.0.0
+base=https://github.com/kubokot-tech/razvilka/releases/download/v1.0.1
 curl -fsSLO "$base/razvilka-setup.sh" &&
   curl -fsSLO "$base/razvilka-setup.sh.sha256" &&
   sha256sum -c razvilka-setup.sh.sha256 &&

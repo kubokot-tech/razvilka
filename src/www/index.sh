@@ -5,6 +5,7 @@ export PATH=/opt/bin:/opt/sbin:/opt/usr/bin:/sbin:/bin:/usr/sbin:/usr/bin HOME=/
 DIR=${RZ_TEST_DIR:-/opt/razvilka}
 FVPN=${RZ_TEST_FVPN:-$DIR/razvilka.sh}
 LOG=${RZ_TEST_LOG:-/opt/var/log/razvilka.log}
+. "$DIR/lock.sh" || exit 1
 LISTS=$DIR/lists
 DNS=${RZ_TEST_DNS:-127.0.0.1}
 DIG=${RZ_TEST_DIG:-dig}
@@ -34,12 +35,17 @@ params() { printf '%s' "$2" | tr '&' '\n' | grep "^$1=" | cut -d= -f2- | while r
 esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 fmt_bytes() { awk -v b="$1" 'BEGIN { if (b < 1000) printf "%d B", b; else if (b < 1000000) printf "%.1f КБ", b/1000; else if (b < 1000000000) printf "%.1f МБ", b/1000000; else printf "%.2f ГБ", b/1000000000 }'; }
 redirect() { printf 'Status: 303 See Other\r\nLocation: ?msg=%s%s\r\n\r\n' "$1" "${2:+&host=$2#check}"; exit 0; }
+redirect_busy() {
+    # Сохраняем обе задачи в редиректе: к следующему GET блокировка уже может освободиться.
+    case "$3" in ''|*[!a-z_-]*) owner=unknown ;; *) owner=$3 ;; esac
+    redirect "$1&skipped=$2&owner=$owner" "${4:-}"
+}
 do_action() {
     msg=$1; shift
-    "$@" >/dev/null 2>&1
+    reply=$("$@" 2>/dev/null)
     rc=$?
     [ "$rc" = 0 ] && redirect "$msg"
-    [ "$rc" = 2 ] && redirect busy
+    [ "$rc" = 2 ] && redirect_busy busy "$2" "$reply"
     redirect action_error
 }
 # запись списка без комментария, в нижнем регистре (AS — в верхнем) — для сравнения
@@ -54,14 +60,19 @@ valid_ipv4() {
 # ---------- действия (POST) ----------
 if [ "$REQUEST_METHOD" = POST ]; then
     csrf_check
-    export LOCK_WAIT=30
+    export LOCK_WAIT=30 LOCK_REPLY=1
     body=$(head -c "${CONTENT_LENGTH:-0}")
     exec </dev/null   # дальше никто не должен читать соединение с браузером
     a=$(param action "$body")
     case "$a" in
         add_entry|save_list|contact)
             exec 9>>"$DIR/.lockf" || redirect action_error
-            "${RZ_TEST_FLOCK:-flock}" -w "$LOCK_WAIT" 9 || redirect busy
+            lock_take "$a" 9 || {
+                [ "$?" = 2 ] && redirect_busy busy "$a" "$lock_owner"
+                redirect action_error
+            }
+            trap 'lock_forget' EXIT
+            trap 'exit 1' HUP INT TERM
             # CLI inherits fd 9 with the same pending settings transaction.
             export LOCK_HELD=1
             ;;
@@ -99,7 +110,7 @@ if [ "$REQUEST_METHOD" = POST ]; then
                 printf 'Status: 303 See Other\r\nLocation: ?msg=backup_done&file=%s\r\n\r\n' "$file"
                 exit 0
             fi
-            [ "$rc" = 2 ] && redirect busy
+            [ "$rc" = 2 ] && redirect_busy busy backup "$archive"
             redirect action_error ;;
         device_save)
             ip=$(param ip "$body" | tr -cd '0-9.' | head -c 15)
@@ -136,9 +147,9 @@ if [ "$REQUEST_METHOD" = POST ]; then
                 printf '%s  # добавлено из проверки %s, %s\n' "$e" "${back:-—}" "$(date +%F)" >> "$f"
             fi
             printf '%s|%s|%s|%s\n' "$e" "$l" "${moved:-}" "${have:-}" > "$DIR/last_add"
-            $FVPN lists >/dev/null 2>&1; rc=$?
+            reply=$("$FVPN" lists 2>/dev/null); rc=$?
             [ "$rc" = 0 ] && redirect added "$back"
-            [ "$rc" = 2 ] && redirect apply_busy "$back"
+            [ "$rc" = 2 ] && redirect_busy apply_busy lists "$reply" "$back"
             redirect apply_error "$back" ;;
         save_list)
             l=$(param list "$body")
@@ -171,10 +182,10 @@ if [ "$REQUEST_METHOD" = POST ]; then
             cp -p "$f" "$f.bak" 2>/dev/null
             mv "$f.new" "$f"
             echo "$l" > "$DIR/last_save_list"
-            if [ "$l" = allow ]; then $FVPN allow >/dev/null 2>&1; else $FVPN lists >/dev/null 2>&1; fi
-            rc=$?
+            if [ "$l" = allow ]; then apply=allow; else apply=lists; fi
+            reply=$("$FVPN" "$apply" 2>/dev/null); rc=$?
             [ "$rc" = 0 ] && redirect saved
-            [ "$rc" = 2 ] && redirect apply_busy
+            [ "$rc" = 2 ] && redirect_busy apply_busy "$apply" "$reply"
             redirect apply_error ;;
         contact)
             param contact "$body" | tr -d '\r' | head -c 600 > "$DIR/contact.txt"
@@ -192,10 +203,12 @@ eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_+
 
 case "$msg" in
     started) m="Основные правила маршрутизации включены." ;;  stopped) m="Основные правила выключены. Отдельные правила для устройств, AI-сервисов и IPv6 по-прежнему действуют, если вы их включили." ;;
-    busy) m="Другая операция ещё выполняется. Повторите через несколько секунд." ;;
+    busy|apply_busy)
+        owner=$(param owner "$q")
+        m=$(lock_message "$(param skipped "$q")" "${owner:-unknown}")
+        [ "$msg" != apply_busy ] || m="Изменения сохранены. $m" ;;
     action_error) m="Операция не выполнена. Подробности — в журнале внизу страницы." ;;
     apply_error) m="Изменения сохранены в файле, но применить их не удалось. Проверьте журнал." ;;
-    apply_busy) m="Изменения сохранены, но пока не применены: выполняется другая операция. Повторите через несколько секунд." ;;
     mode) m="Настройка на случай сбоя VPN сохранена." ;; checked) m="Проверка выполнена." ;;
     updated) m="Список российских сетей обновлён." ;; killtest) m="Началась трёхминутная проверка блокировки. Её можно остановить досрочно." ;;
     killtest_off) m="Проверка блокировки остановлена." ;; vpn_restart) m="VPN перезапущен." ;;
@@ -715,7 +728,7 @@ $(if [ -s "$DIR/vpn.missing" ]; then printf '<details><summary>Для некот
 
 <section class="card" id="journal" aria-labelledby="journal-title">
 <div class="journal-head"><h2 id="journal-title">Журнал</h2>
-$([ -f "$LOG" ] && [ ! -L "$LOG" ] && [ -r "$LOG" ] && echo '<a class="btn" href="/log/download" download="razvilka.log">Скачать журнал</a>')
+$([ -f "$LOG" ] && [ -s "$LOG" ] && [ ! -L "$LOG" ] && [ -r "$LOG" ] && echo '<a class="btn" href="/log/download">Скачать журнал</a>')
 </div>
 EOF
 log_source=/dev/null
