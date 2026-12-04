@@ -46,6 +46,12 @@ do_action() {
     rc=$?
     [ "$rc" = 0 ] && redirect "$msg"
     [ "$rc" = 2 ] && redirect_busy busy "$2" "$reply"
+    case "$msg" in
+        vpn_selected) redirect vpn_select_error ;;
+        vpn_restart) redirect vpn_restart_error ;;
+        dns_on|dns_off) redirect dns_error ;;
+        countries_saved) redirect countries_error ;;
+    esac
     redirect action_error
 }
 # запись списка без комментария, в нижнем регистре (AS — в верхнем) — для сравнения
@@ -83,11 +89,23 @@ if [ "$REQUEST_METHOD" = POST ]; then
         mode_kill)    do_action mode $FVPN mode kill ;;
         mode_soft)    do_action mode $FVPN mode soft ;;
         mode_direct)  do_action mode $FVPN mode direct ;;
+        vpn_select_save)
+            iface=$(param vpn_if "$body")
+            case "$iface" in ''|-*|*[!A-Za-z0-9_.+-]*) redirect vpn_select_error ;; esac
+            do_action vpn_selected "$FVPN" vpn-select interface "$iface" ;;
+        dns_save)
+            if [ "$(param dns_protect "$body")" = 1 ]; then do_action dns_on $FVPN dns-protect on; else do_action dns_off $FVPN dns-protect off; fi ;;
+        countries_save)
+            profile=$(param countries "$body")
+            case "$profile" in ru|ru+by|by) do_action countries_saved $FVPN countries "$profile" ;; *) redirect unknown ;; esac ;;
         check)        do_action checked $FVPN watchdog ;;
         update)       do_action updated $FVPN update ;;
         killtest)     do_action killtest $FVPN killtest 3 ;;
         killtest_off) do_action killtest_off $FVPN killtest off ;;
-        vpn_restart)  do_action vpn_restart $FVPN vpn-restart ;;
+        vpn_restart)
+            iface=$(param vpn_if "$body")
+            case "$iface" in ''|-*|*[!A-Za-z0-9_.+-]*) redirect vpn_restart_error ;; esac
+            do_action vpn_restart "$FVPN" vpn-restart "$iface" ;;
         ai_save)
             if [ "$(param ai_protect "$body")" = 1 ]; then
                 do_action ai_on $FVPN ai-on
@@ -200,9 +218,10 @@ msg=$(param msg "$q")
 host=$(param host "$q" | tr -cd 'A-Za-z0-9.-' | head -c 253)
 
 eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_+-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
+case "${S_countries:-ru}" in by) country_code=BY ;; ru+by) country_code=RU+BY ;; *) country_code=RU ;; esac
 
 case "$msg" in
-    started) m="Основные правила маршрутизации включены." ;;  stopped) m="Основные правила выключены. Отдельные правила для устройств, AI-сервисов и IPv6 по-прежнему действуют, если вы их включили." ;;
+    started) m="Основные правила маршрутизации включены." ;;  stopped) m="Основные правила выключены. Правила устройств, AI-защита, DNS роутера и блокировка IPv6 работают по своим настройкам." ;;
     busy|apply_busy)
         owner=$(param owner "$q")
         m=$(lock_message "$(param skipped "$q")" "${owner:-unknown}")
@@ -210,10 +229,18 @@ case "$msg" in
     action_error) m="Операция не выполнена. Подробности — в журнале внизу страницы." ;;
     apply_error) m="Изменения сохранены в файле, но применить их не удалось. Проверьте журнал." ;;
     mode) m="Настройка на случай сбоя VPN сохранена." ;; checked) m="Проверка выполнена." ;;
-    updated) m="Список российских сетей обновлён." ;; killtest) m="Началась трёхминутная проверка блокировки. Её можно остановить досрочно." ;;
+    updated) m="Список сетей $country_code обновлён." ;; countries_saved) m="Профиль прямого доступа сохранён: $country_code." ;;
+    killtest) m="Началась трёхминутная проверка блокировки. Её можно остановить досрочно." ;;
     killtest_off) m="Проверка блокировки остановлена." ;; vpn_restart) m="VPN перезапущен." ;;
     contact) m="Контакт для связи обновлён на странице сбоя." ;;
     ai_on) m="Защита известных адресов Claude Code и ChatGPT включена." ;;
+    dns_on) m="Для 1.1.1.1 и 9.9.9.9 включена защита от выхода через провайдера." ;;
+    dns_off) m="Для 1.1.1.1 и 9.9.9.9 снова действуют обычные маршруты роутера." ;;
+    dns_error) m="Не удалось применить DNS-маршруты. Подробности в журнале." ;;
+    vpn_selected) m="Основной VPN — $S_vpn_if." ;;
+    vpn_select_error) m="Не удалось выбрать основной VPN. Проверьте, отвечает ли выбранный туннель, и посмотрите журнал." ;;
+    vpn_restart_error) m="Не удалось подтвердить перезапуск. Сверьте имя основного VPN и посмотрите журнал." ;;
+    countries_error) m="Не удалось применить профиль стран. Проверьте журнал перед повторной попыткой." ;;
     ai_off) m="AI-защита выключена." ;;
     ipv6_on) m="Внешний IPv6 заблокирован." ;;
     ipv6_off) m="Внешний IPv6 разрешён." ;;
@@ -239,8 +266,8 @@ esac
 if [ "$S_enabled" != 1 ]; then st="off"; stt="Основные правила выключены"; std="Без индивидуального правила устройство использует обычный маршрут роутера."
     [ "$S_ai_active" = 1 ] && std="$std Защита адресов Claude Code и ChatGPT остаётся включённой."
 elif [ "$S_killtest" = 1 ]; then st="warn"; stt="Идёт проверка блокировки"; std="Роутер временно применил ограничения на случай сбоя VPN. Проверку можно остановить в разделе «Управление»."
-elif [ "$S_tunnel" = 1 ] && [ "$S_rule" = 1 ]; then st="ok"; stt="Основной VPN работает"; std="Российские IPv4-адреса идут напрямую, зарубежные — через VPN."
-elif [ "$S_kill" = 1 ]; then st="bad"; stt="Действует блокировка"; std="Роутер ограничил прямой доступ к зарубежным адресам. Российские сети и разрешённые исключения остаются доступны через провайдера."
+elif [ "$S_tunnel" = 1 ] && [ "$S_rule" = 1 ]; then st="ok"; stt="Основной VPN работает"; std="Сети $country_code идут напрямую, остальные IPv4-адреса — через VPN."
+elif [ "$S_kill" = 1 ]; then st="bad"; stt="Действует блокировка"; std="Роутер ограничил прямой доступ к зарубежным адресам. Сети $country_code и разрешённые исключения остаются доступны через провайдера."
 elif [ "$S_tunnel" != 1 ] && [ "$S_rule" != 1 ]; then st="bad"; stt="Основной VPN недоступен"; std="Основное правило VPN сейчас отключено. Для устройств без отдельных правил роутер использует обычный маршрут провайдера."
     [ "$S_ai_active" = 1 ] && std="$std Для защищённых AI-адресов прямой маршрут через провайдера запрещён."
 elif [ "$S_tunnel" != 1 ]; then st="warn"; stt="VPN не отвечает"; std="Неудачных проверок подряд — ${S_fails:-0}. Роутер проверяет связь каждую минуту."
@@ -300,6 +327,8 @@ color:var(--mut);text-decoration:none;font-size:13.5px;font-weight:600;border:1p
 .msg{display:flex;gap:10px;align-items:flex-start;background:var(--accs);color:var(--fg);border:1px solid var(--line);
 border-left:4px solid var(--acc);border-radius:14px;padding:12px 14px;margin-bottom:16px}
 .msg svg{color:var(--acc);margin-top:2px}
+.msg.error{background:var(--badb);border-left-color:var(--bad)}.msg.error svg{color:var(--bad)}
+.msg.busy{background:var(--warnb);border-left-color:var(--warn)}.msg.busy svg{color:var(--warn)}
 .hero{--c:var(--off);--cb:var(--offb);position:relative;overflow:hidden;display:grid;grid-template-columns:auto minmax(0,1fr) minmax(180px,228px);gap:18px;align-items:center;
 padding:22px;border-radius:24px;margin-bottom:14px;border:1px solid var(--line);box-shadow:var(--sh);
 background:linear-gradient(135deg,var(--cb) 0%,var(--cb) 35%,var(--card) 100%)}
@@ -467,7 +496,14 @@ main{padding:28px 24px 48px}
 <a class="ref" href="/status" title="Страница статуса без пароля"><span>Статус</span></a>
 </header>
 EOF
-[ -n "$m" ] && printf '<div class="msg" role="status"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg><div>%s</div></div>\n' "$(printf '%s' "$m" | esc)"
+if [ -n "$m" ]; then
+    case "$msg" in
+        *_error|badentry) feedback_class="msg error"; feedback_role=alert ;;
+        busy|apply_busy) feedback_class="msg busy"; feedback_role=status ;;
+        *) feedback_class=msg; feedback_role=status ;;
+    esac
+    printf '<div class="%s" role="%s"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg><div>%s</div></div>\n' "$feedback_class" "$feedback_role" "$(printf '%s' "$m" | esc)"
+fi
 cat <<EOF
 <section class="hero $st" aria-live="polite">
 <div class="ico" aria-hidden="true"><svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">$ico</svg></div>
@@ -489,10 +525,11 @@ $([ "$S_enabled" = 1 ] && echo 'Выключить Развилку' || echo 'В
 <div class="tile"><span class="k">VPN-туннель</span><span class="v"><i class="led $([ "$S_tunnel" = 1 ] && echo on || echo no)"></i>$([ "$S_tunnel" = 1 ] && echo "отвечает" || echo "не отвечает")</span>${S_vpn_ip:+<small>$S_vpn_ip</small>}</div>
 <div class="tile"><span class="k">Дополнительный VPN</span><span class="v">${S_vpn2_if:-не настроен}</span><small>$([ -z "$S_vpn2_if" ] && echo "задаётся при установке или обновлении" || { [ "$S_vpn2_tunnel" = 1 ] && echo "отвечает" || echo "не отвечает"; })</small></div>
 <div class="tile"><span class="k">При сбое VPN</span><span class="v">$([ "$S_failmode" = kill ] && echo "блокировка" || { [ "$S_failmode" = soft ] && echo "с исключениями" || echo "напрямую"; })</span></div>
-<div class="tile"><span class="k">Сети РФ напрямую</span><span class="v">${S_ru:-0}</span><small>обновление · ${S_ru_date:-—}</small></div>
+<div class="tile"><span class="k">Сети $country_code напрямую</span><span class="v">${S_ru:-0}</span><small>обновление · ${S_ru_date:-—}</small></div>
 <div class="tile"><span class="k">Адрес VPN-сервера</span><span class="v">${S_servers:-—}</span></div>
 <div class="tile"><span class="k">Ручные списки</span><span class="v">${S_direct_n:-0} напрямую · ${S_vpn_n:-0} через VPN</span></div>
 <div class="tile"><span class="k">AI-защита</span><span class="v">$(if [ "$S_ai_protect" != 1 ]; then echo "выключена"; elif [ "$S_ai_active" = 1 ]; then echo "включена · ${S_ai_routes:-0} адресов"; else echo "ошибка применения"; fi)</span>$([ "${S_ai_failed:-0}" -gt 0 ] && echo "<small>Без ответа DNS — $S_ai_failed. Роутер сохранил прежние адреса.</small>")</div>
+<div class="tile"><span class="k">DNS самого роутера</span><span class="v">$(if [ "$S_dns_protect" != 1 ]; then echo "обычные маршруты"; elif [ "$S_dns_active" = 1 ]; then echo "выход через провайдера закрыт"; else echo "защита не подтверждена"; fi)</span><small>1.1.1.1 и 9.9.9.9</small></div>
 <div class="tile"><span class="k">Отдельные устройства</span><span class="v">${S_devices_n:-0}</span>$([ "${S_devices_n:-0}" -gt 0 ] && { [ "$S_devices_active" = 1 ] && echo '<small>индивидуальные правила применены</small>' || echo '<small>проверьте правила в диагностике</small>'; })</div>
 <div class="tile"><span class="k">Внешний IPv6</span><span class="v">$([ "$S_ipv6_blocked" = 1 ] && echo "заблокирован" || echo "разрешён")</span></div>
 <div class="tile"><span class="k">Выход к провайдеру</span><span class="v">${S_gw:-${S_wan_dev:-—}}</span>$([ -z "$S_gw" ] && [ -n "$S_wan_dev" ] && echo '<small>маршрут без шлюза</small>')</div>
@@ -565,7 +602,7 @@ if [ -n "$host" ]; then
             for e in $mv; do chips="$chips<span class=\"chip vpn\">в «через VPN»: $(echo "$e" | esc)</span>"; done
             [ -n "$md" ] && [ -n "$mv" ] && chips="$chips<span class=\"chip mut\">совпадения в обоих списках</span>"
             [ "$ai" = 1 ] && chips="$chips<span class=\"chip vpn\">адрес в списке AI-защиты</span>"
-            [ "$(g ru)" = 1 ] && chips="$chips<span class=\"chip mut\">сеть РФ</span>" || chips="$chips<span class=\"chip mut\">зарубежная сеть</span>"
+            [ "$(g ru)" = 1 ] && chips="$chips<span class=\"chip mut\">сеть $country_code</span>" || chips="$chips<span class=\"chip mut\">зарубежная сеть</span>"
             as=$(g asn); [ -n "$as" ] && chips="$chips<span class=\"chip mut\">AS$as $(g holder | esc)</span>"
             adds="$(addbtn isp "$ip" "IP $ip → напрямую")$(addbtn vpn "$ip" "IP $ip → через VPN")"
             [ -n "$as" ] && adds="$adds$(addbtn isp "AS$as" "вся AS$as → напрямую")$(addbtn vpn "AS$as" "вся AS$as → через VPN")"
@@ -603,7 +640,37 @@ cat <<EOF
 <div class="actions">
 <form method="post"><button name="action" value="check">Проверить соединение</button></form>
 </div>
-<details class="setting"$(if [ "$S_killtest" = 1 ] || { [ "$msg" = saved ] && [ "${ln:-}" = allow ]; }; then echo ' open'; else case "$msg" in (mode|ai_on|ai_off|ipv6_on|ipv6_off|killtest|killtest_off) echo ' open';; esac; fi)>
+<details class="setting"$(case "$msg" in (vpn_selected|vpn_select_error) echo ' open' ;; esac)>
+<summary>Основной и дополнительный VPN</summary>
+$(if [ -n "$S_vpn2_if" ]; then cat <<VPNFORM
+<form method="post" action="?" aria-labelledby="vpn-role-title">
+<input type="hidden" name="action" value="vpn_select_save">
+<label for="vpn-role" id="vpn-role-title">Какой туннель использовать по умолчанию</label>
+<select id="vpn-role" name="vpn_if">
+<option value="$S_vpn_if" selected>$S_vpn_if · основной · $([ "$S_tunnel" = 1 ] && echo 'отвечает' || echo 'не отвечает')</option>
+<option value="$S_vpn2_if">$S_vpn2_if · дополнительный · $([ "$S_vpn2_tunnel" = 1 ] && echo 'отвечает' || echo 'не отвечает')</option>
+</select>
+<p class="mut">Выбранный туннель станет основным для общих маршрутов, AI-защиты и защищённых DNS-адресов. Правила устройств сохранят привязку к роли VPN.</p>
+<button class="pri" type="submit">Применить выбор</button>
+</form>
+VPNFORM
+else printf '<p class="mut">Основной VPN — %s. Второй туннель можно указать при установке параметром <code>--vpn2-if</code>.</p>\n' "$S_vpn_if"; fi)
+</details>
+<details class="setting"$(case "$msg" in (countries_saved|countries_error) echo ' open' ;; esac)>
+<summary>Страны прямого доступа</summary>
+<form method="post" action="?" aria-labelledby="countries-title">
+<input type="hidden" name="action" value="countries_save">
+<label for="countries" id="countries-title">Сети каких стран открывать через провайдера</label>
+<select id="countries" name="countries">
+<option value="ru"$([ "${S_countries:-ru}" = ru ] && echo ' selected')>Только Россия</option>
+<option value="ru+by"$([ "${S_countries:-ru}" = ru+by ] && echo ' selected')>Россия + Беларусь</option>
+<option value="by"$([ "${S_countries:-ru}" = by ] && echo ' selected')>Только Беларусь</option>
+</select>
+<p class="mut">Остальные внешние IPv4-адреса пойдут через VPN. При смене профиля список скачивается заново; при ошибке загрузки прежние настройки сохраняются.</p>
+<div class="inline"><button class="pri" type="submit">Сохранить и применить</button><span class="mut">сейчас: $country_code, сетей: ${S_ru:-0}</span></div>
+</form>
+</details>
+<details class="setting"$(if [ "$S_killtest" = 1 ] || { [ "$msg" = saved ] && [ "${ln:-}" = allow ]; }; then echo ' open'; else case "$msg" in (mode|ai_on|ai_off|dns_on|dns_off|dns_error|ipv6_on|ipv6_off|killtest|killtest_off) echo ' open';; esac; fi)>
 <summary>Защита и поведение при сбое VPN</summary>
 <div class="sub">При сбое основного VPN</div>
 <p class="mut" style="margin:-4px 0 10px">Во время работы роутер переключается после двух неудачных проверок подряд. При запуске без VPN блокировка действует сразу, если она выбрана.</p>
@@ -613,7 +680,7 @@ cat <<EOF
 <form method="post"><button class="$([ "$S_failmode" = kill ] && echo sel)" aria-pressed="$([ "$S_failmode" = kill ] && echo true || echo false)" name="action" value="mode_kill"><span>Блокировать</span><small>закрыть зарубежные адреса</small></button></form>
 </div>
 <div class="note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.01"/></svg>
-<span>Эта настройка относится к зарубежным адресам, для которых нет отдельного правила. Российские сети из загруженного списка остаются доступны через провайдера. В режиме «С исключениями» можно также разрешить сети, откуда сайты загружают шрифты, скрипты или капчу.</span></div>
+<span>Эта настройка относится к зарубежным адресам, для которых нет отдельного правила. Сети $country_code из загруженного списка остаются доступны через провайдера. В режиме «С исключениями» можно также разрешить сети, откуда сайты загружают шрифты, скрипты или капчу.</span></div>
 <form method="post" action="?" aria-labelledby="ipv6-title">
 <input type="hidden" name="action" value="ipv6_save">
 <div class="sub" id="ipv6-title">Внешний IPv6</div>
@@ -627,6 +694,13 @@ cat <<EOF
 <label class="chk" for="ai-protect"><input id="ai-protect" type="checkbox" name="ai_protect" value="1" aria-describedby="ai-help"$([ "$S_ai_protect" = 1 ] && echo ' checked')><span><b>Подключаться к AI-сервисам только через VPN</b><small>Для известных IPv4-адресов Claude Code и ChatGPT</small></span></label>
 <p class="mut" id="ai-help">Если туннель исчезнет, соединения с адресами из списка будут заблокированы. Список обновляется каждый час. Другие сайты на том же IP тоже попадут под правило. Правила отдельных устройств имеют приоритет. Для IPv6 используйте настройку выше.</p>
 <div class="inline"><button class="pri" type="submit">Сохранить настройку AI-защиты</button>$([ "$S_ai_protect" = 1 ] && echo "<span class=\"mut\">защищено адресов и подсетей: ${S_ai_routes:-0}</span>")</div>
+</form>
+<form method="post" action="?" aria-labelledby="dns-title">
+<input type="hidden" name="action" value="dns_save">
+<div class="sub" id="dns-title">DNS самого роутера</div>
+<label class="chk" for="dns-protect"><input id="dns-protect" type="checkbox" name="dns_protect" value="1" aria-describedby="dns-help"$([ "$S_dns_protect" = 1 ] && echo ' checked')><span><b>Направлять 1.1.1.1 и 9.9.9.9 только через основной VPN</b></span></label>
+<p class="mut" id="dns-help">При сбое VPN эти два адреса недоступны с роутера. Для других DNS-серверов и запросов с устройств действуют их обычные правила.</p>
+<div class="inline"><button class="pri" type="submit">Сохранить настройку DNS</button></div>
 </form>
 $(if [ "$S_failmode" = soft ]; then
   echo '<form method="post" class="allow"><input type="hidden" name="action" value="save_list"><input type="hidden" name="list" value="allow">'
@@ -642,11 +716,11 @@ fi)
 $(if [ "$S_killtest" = 1 ]; then echo '<form method="post"><button class="pri" name="action" value="killtest_off">Остановить тест</button></form>'; elif [ "$S_enabled" = 1 ]; then echo '<form method="post"><button name="action" value="killtest">Проверить блокировку на 3 минуты</button></form>'; fi)
 </div>
 </details>
-<details class="setting"$(case "$msg" in (updated|vpn_restart|doctor|backup_done) echo ' open';; esac)>
+<details class="setting"$(case "$msg" in (updated|vpn_restart|vpn_restart_error|doctor|backup_done) echo ' open';; esac)>
 <summary>Обслуживание</summary>
 <div class="actions">
-<form method="post"><button class="danger" name="action" value="vpn_restart">Перезапустить VPN</button></form>
-<form method="post"><button name="action" value="update">Обновить список сетей РФ</button></form>
+$(if [ "$S_vpn_restart_available" = 1 ]; then printf '<form method="post"><input type="hidden" name="vpn_if" value="%s"><button class="danger" name="action" value="vpn_restart">Перезапустить %s</button></form>\n' "$S_vpn_if" "$S_vpn_if"; else printf '<p class="mut">Для %s команда перезапуска не настроена.</p>\n' "$S_vpn_if"; fi)
+<form method="post"><button name="action" value="update">Обновить список сетей $country_code</button></form>
 <form method="post"><button name="action" value="doctor">Диагностика</button></form>
 <form method="post"><button name="action" value="backup">Создать резервную копию</button></form>
 </div>

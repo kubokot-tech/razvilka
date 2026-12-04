@@ -3,7 +3,7 @@
 
 TAR_BIN=${TAR_BIN:-/opt/bin/tar}
 BACKUP_DIR=$DIR/backups
-BACKUP_FILES='razvilka.conf devices.conf failmode contact.txt web.users csrf.token ai_protect ipv6_block enabled kill-allow.presets lists/direct.list lists/vpn.list lists/kill-allow.list'
+BACKUP_FILES='razvilka.conf devices.conf failmode contact.txt web.users csrf.token ai_protect ipv6_block enabled dns_direct kill-allow.presets lists/direct.list lists/vpn.list lists/kill-allow.list'
 BACKUP_REQUIRED='razvilka.conf failmode web.users csrf.token lists/direct.list lists/vpn.list'
 
 # Все пути заданы константами пакета. Запись через rename сохраняет прежний файл при ошибке копирования.
@@ -73,7 +73,12 @@ restore_unpack() (
 restore_validate_conf() {
     # Старые архивы могут содержать произвольную команду перезапуска, уже разрешённую
     # локальным администратором. Из нового архива разрешаем только штатный init restart.
-    TRUSTED_RESTART="$VPN_RESTART" awk '
+    TRUSTED_PRIMARY="$VPN_IF" TRUSTED_SECONDARY="$VPN2_IF" TRUSTED_RESTART="$VPN_RESTART" TRUSTED_RESTART2="$VPN2_RESTART" awk '
+        function allowed_restart(iface, cmd) {
+            return cmd=="" || cmd ~ /^\/opt\/etc\/init\.d\/S[0-9][0-9][A-Za-z0-9_-]+ restart$/ ||
+                (iface!="" && ((iface==ENVIRON["TRUSTED_PRIMARY"] && cmd==ENVIRON["TRUSTED_RESTART"]) ||
+                (iface==ENVIRON["TRUSTED_SECONDARY"] && cmd==ENVIRON["TRUSTED_RESTART2"])))
+        }
         function ipv4(s, a,i) {
             if (split(s,a,".")!=4) return 0
             for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]>255) return 0
@@ -87,10 +92,21 @@ restore_validate_conf() {
             if (q=="\"" || q==sprintf("%c",39)) {
                 if (length(v)<2 || substr(v,length(v))!=q) exit 1
                 v=substr(v,2,length(v)-2)
-                if (index(v,q) || (q=="\"" && v ~ /[$`\\]/)) exit 1
+                if ((k=="VPN_RESTART" || k=="VPN2_RESTART") && q=="\"") {
+                    decoded=""
+                    for (i=1;i<=length(v);i++) {
+                        ch=substr(v,i,1)
+                        if (ch=="\\") {
+                            ch=substr(v,++i,1)
+                            if (ch=="" || !index("\\\"$`",ch)) exit 1
+                        } else if (ch=="\"" || ch=="$" || ch=="`") exit 1
+                        decoded=decoded ch
+                    }
+                    v=decoded
+                } else if (index(v,q) || (q=="\"" && v ~ /[$`\\]/)) exit 1
             } else if (v !~ /^[A-Za-z0-9_.:\/@+-]*$/) exit 1
-            if (k=="VPN_RESTART") {
-                if (v!="" && v!=ENVIRON["TRUSTED_RESTART"] && v !~ /^\/opt\/etc\/init\.d\/S[0-9][0-9][A-Za-z0-9_-]+ restart$/) exit 1
+            if (k=="VPN_RESTART" || k=="VPN2_RESTART") {
+                fields[k]=v
             } else if (k=="LAN_IP" || k=="ALIAS_IP") {
                 if (!(k=="ALIAS_IP" && v=="") && (!ipv4(v) || v=="0.0.0.0")) exit 1
             } else if (k=="VPN_SERVERS_EXTRA" || k=="VPN2_SERVERS_EXTRA") {
@@ -99,10 +115,17 @@ restore_validate_conf() {
                 if (v!~/^[0-9]+$/ || v+0<1 || v+0>65535) exit 1
             } else if (k=="CAPTIVE_STUB") {
                 if(v!="0" && v!="1") exit 1
+            } else if (k=="DIRECT_COUNTRIES") {
+                if(v!="ru" && v!="ru+by" && v!="by") exit 1
             } else if (k ~ /^(LAN_IF|VPN_IF|ISP_IF|VPN2_IF|VPN_PROCESS|VPN2_PROCESS|HOSTNAME_LAN)$/) {
                 if (v=="" && k ~ /^(LAN_IF|VPN_IF|ISP_IF)$/) exit 1
                 if (v!="" && v!~/^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/) exit 1
+                fields[k]=v
             } else exit 1
+        }
+        END {
+            if (!allowed_restart(fields["VPN_IF"],fields["VPN_RESTART"]) ||
+                !allowed_restart(fields["VPN2_IF"],fields["VPN2_RESTART"])) exit 1
         }
     ' "$1"
 }
@@ -138,13 +161,14 @@ $(restore_web_values "$previous")
 EOF
     old_lan_if=$(DIR=$previous; load_router_config && printf '%s' "$LAN_IF") || exit 1
     load_router_config || exit 1
-    rm -f "$DIR/devices.state" || exit 1
+    rm -f "$STATE" "$DIR/devices.state" || exit 1
     if [ -f "$ENABLED" ]; then
         start_main || exit 1
     elif [ -f "$previous/enabled" ]; then
         stop_main || exit 1
     else
         device_apply || exit 1
+        dns_apply || exit 1
     fi
     if ai_is_on; then
         if [ ! -f "$ENABLED" ]; then ai_refresh && ai_apply || exit 1; fi
@@ -185,12 +209,23 @@ restore_settings() (
         echo 'restore: архив неполон или содержит недопустимые настройки' >&2; exit 1
     }
     restore_files=$BACKUP_FILES
+    new_profile=$(DIR=$work/new; load_router_config && country_profile) || exit 1
+    if [ "$new_profile" != "$(country_profile)" ] || [ ! -s "$RU_LIST" ]; then
+        # Старые архивы содержат профиль, но не CIDR. Скачиваем до смены
+        # работающих настроек; сам список участвует в том же откате, что конфиг.
+        DIRECT_COUNTRIES="$new_profile" download "$work/new/ru.cidr" || {
+            echo "restore: не удалось подготовить список сетей для $new_profile" >&2
+            exit 1
+        }
+        restore_files="$restore_files ru.cidr"
+    fi
     [ ! -f "$work/new/lighttpd.conf" ] || restore_files="$restore_files lighttpd.conf"
     settings_copy "$DIR" "$work/old" $restore_files || exit 1
     # Старый конфиг веб-сервера нужен и для сравнения при обновлении со старой версии.
     if [ -f "$DIR/lighttpd.conf" ] && [ ! -f "$work/old/lighttpd.conf" ]; then
         cp "$DIR/lighttpd.conf" "$work/old/lighttpd.conf" || exit 1
     fi
+    migrate_vpn_cache "$VPN_IF" || exit 1
     restore_finish() {
         result=$?
         trap - EXIT HUP INT TERM

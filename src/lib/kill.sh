@@ -17,7 +17,7 @@
 KILL_PRIO=30019
 CAPTIVE_CHAIN=RAZVILKA_CAPTIVE
 
-# ipset «не трогать заглушкой»: сети РФ + «напрямую» + VPN-сервер + DNS + частные сети.
+# ipset «не трогать заглушкой»: выбранные страны + «напрямую» + VPN-сервер + DNS + частные сети.
 # Нужен только для одного правила nat (tcp/80 на зарубежные адреса -> заглушка): IP служебных адресов
 # проверки интернета (captive.apple.com, connectivitycheck.gstatic.com...) меняются постоянно, списком
 # конкретных IP их не поймать. Блокирует при этом маршрутизация, не iptables.
@@ -28,19 +28,23 @@ build_set() {
         for p in $PRIVATE; do echo "add ${SET}_tmp $p -exist"; done
         for r in $RESOLVERS; do echo "add ${SET}_tmp $r -exist"; done
         for v in $(vpn_servers); do echo "add ${SET}_tmp $v -exist"; done
-        awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$RU_LIST"
-        [ -f "$DIR/direct.resolved" ] && awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$DIR/direct.resolved"
-    } > "$DIR/ipset.restore"
-    ipset create $SET hash:net maxelem 131072 -exist
+        awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$RU_LIST" || return 1
+        [ ! -f "$DIR/direct.resolved" ] || awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$DIR/direct.resolved"
+    } > "$DIR/ipset.restore" || return 1
+    ipset create $SET hash:net maxelem 131072 -exist || return 1
     ipset restore < "$DIR/ipset.restore" && ipset swap ${SET}_tmp $SET && ipset destroy ${SET}_tmp
 }
 
 captive_on() {
     [ "$CAPTIVE_STUB" = 1 ] || { captive_off; return 0; }
     command -v ipset >/dev/null 2>&1 || return 0
-    # пустой или битый набор = заглушка перехватила бы и российские http-сайты — тогда без заглушки
+    # пустой или битый набор = заглушка перехватила бы HTTP-сайты выбранных стран — тогда без заглушки
+    minimum=$(country_min_total "$DIRECT_COUNTRIES") || return 1
+    [ "$minimum" -le 1000 ] || minimum=1000
+    if [ ! -s "$RU_LIST" ] || [ "$(wc -l < "$RU_LIST")" -le "$minimum" ]; then
+        log "заглушка: в списке стран подозрительно мало сетей — без неё"; captive_off; return 0
+    fi
     build_set || { log "заглушка: не собрался ipset — без неё"; captive_off; return 0; }
-    [ "$(grep -c '^add' "$DIR/ipset.restore")" -gt 1000 ] || { log "заглушка: в наборе подозрительно мало сетей — без неё"; captive_off; return 0; }
     iptables -t nat -N $CAPTIVE_CHAIN 2>/dev/null
     iptables -t nat -F $CAPTIVE_CHAIN
     # У телевизора с прямым выходом HTTP к зарубежному видеосерверу тоже идёт по политике устройства.
@@ -96,7 +100,7 @@ kill_on() {
         [ "$kill_mode" = soft ] && [ -n "$wan_route" ] && [ -f "$DIR/allow.resolved" ] \
             && isp_prefix_routes "$wan_route" "$TABLE" "$DIR/allow.resolved"
         # публичные DNS — напрямую: иначе устройства с «зашитым» DNS (Android, Chromecast, ноутбуки)
-        # потеряют и российские сайты
+        # потеряют и сайты выбранных стран
         [ -n "$wan_route" ] && for r in $RESOLVERS; do echo "route replace $r $wan_route table $TABLE"; done
         [ -f "$DIR/vpn.resolved" ] && grep -vxF -f "$DIR/direct.resolved" "$DIR/vpn.resolved" 2>/dev/null \
             | awk -v t="$FORCE_TABLE" '{print "route replace prohibit " $1 " table " t}'

@@ -28,6 +28,7 @@ watchdog() {
     fi
     device_apply || watchdog_rc=1
     ai_apply || watchdog_rc=1
+    dns_apply || watchdog_rc=1
     if killtest_active; then
         kill_on || watchdog_rc=1
         return "$watchdog_rc"
@@ -157,7 +158,12 @@ doctor() {
         doctor_ok 'основная схема выключена'
     fi
     n=$(lines "$RU_LIST")
-    [ "$n" -gt 3000 ] && doctor_ok "сетей РФ в списке: $n" || doctor_warn "список сетей РФ отсутствует или подозрительно мал: $n"
+    if profile=$(country_profile); then
+        minimum=$(country_min_total "$profile")
+        [ "$n" -gt "$minimum" ] && doctor_ok "профиль $(country_label "$profile"), сетей в списке: $n" || doctor_warn "список $(country_label "$profile") отсутствует или подозрительно мал: $n"
+    else
+        doctor_fail "неизвестный профиль DIRECT_COUNTRIES: $DIRECT_COUNTRIES"
+    fi
     if ai_is_on; then
         ai_ok && doctor_ok "AI-защита активна: $(wc -l < "$AI_RESOLVED") адресов и подсетей" || doctor_fail 'AI-защита включена, но применена не полностью'
     else
@@ -190,7 +196,16 @@ doctor() {
     else
         doctor_ok "панель слушает только $LAN_IP:$WEB_PORT"
     fi
-    [ -n "$(resolve chatgpt.com | head -1)" ] && doctor_ok 'DNS разрешает chatgpt.com' || doctor_warn 'DNS не может разрешить chatgpt.com'
+    if dns_is_on; then
+        dns_ok && doctor_ok "для запросов роутера к $DNS_UPSTREAMS установлен запрет выхода через провайдера" || doctor_fail "не удалось подтвердить DNS-маршруты к $DNS_UPSTREAMS"
+    else
+        doctor_warn "для $DNS_UPSTREAMS действуют обычные маршруты роутера"
+    fi
+    [ -n "$(resolve chatgpt.com | head -1)" ] && doctor_ok 'локальный DNS разрешает chatgpt.com' || doctor_warn 'локальный DNS не может разрешить chatgpt.com'
+    dig +short +time=3 +tries=1 example.com A @1.1.1.1 2>/dev/null | grep -E "$IPV4" >/dev/null \
+        && doctor_ok '1.1.1.1 ответил на DNS-запрос' || doctor_warn 'нет DNS-ответа от 1.1.1.1'
+    curl -sf -m 6 -o /dev/null -H 'accept: application/dns-json' 'https://1.1.1.1/dns-query?name=example.com&type=A' 2>/dev/null \
+        && doctor_ok 'DNS-over-HTTPS через 1.1.1.1 отвечает' || doctor_warn 'DNS-over-HTTPS через 1.1.1.1 недоступен'
     return "$DOCTOR_FAIL"
 }
 
@@ -206,7 +221,12 @@ status_kv() {
     echo "routes=$(table_count $TABLE)"
     echo "ru=$(lines "$RU_LIST")"
     echo "ru_date=$(date -r "$RU_LIST" '+%F %H:%M' 2>/dev/null)"
+    profile=$(country_profile 2>/dev/null) || profile=invalid
+    echo "countries=$profile"
+    echo "dns_protect=$(dns_is_on && echo 1 || echo 0)"
+    echo "dns_active=$(dns_ok && echo 1 || echo 0)"
     echo "vpn_if=$VPN_IF"
+    echo "vpn_restart_available=$([ -n "$VPN_RESTART" ] && echo 1 || echo 0)"
     echo "vpn2_if=$VPN2_IF"
     echo "vpn2_tunnel=$([ -n "$VPN2_IF" ] && tunnel_ok "$VPN2_IF" && echo 1 || echo 0)"
     echo "vpn_rx_bytes=$(traffic_bytes "$VPN_IF" | cut -d'|' -f1)"

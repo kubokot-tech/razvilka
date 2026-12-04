@@ -17,7 +17,8 @@ task_name() {
     case "$1" in
         watchdog) echo 'проверка VPN и маршрутов' ;;
         lists) echo 'обновление ручных списков' ;;
-        update) echo 'обновление российских подсетей' ;;
+        update) echo 'обновление списка стран' ;;
+        countries) echo 'смена профиля стран' ;;
         start|service-start) echo 'запуск маршрутизации' ;;
         stop|service-stop) echo 'остановка маршрутизации' ;;
         alias-on) echo 'проверка адреса веб-панели' ;;
@@ -38,6 +39,8 @@ task_name() {
         ai-on) echo 'включение AI-защиты' ;;
         ai-off) echo 'отключение AI-защиты' ;;
         ai-refresh|ai-apply) echo 'обновление маршрутов AI-защиты' ;;
+        dns-protect) echo 'настройка DNS-защиты' ;;
+        vpn-select) echo 'переключение основного VPN' ;;
         device-set|device-apply) echo 'применение правил устройств' ;;
         device-del|device-clear-rules) echo 'удаление правил устройств' ;;
         *) echo 'неизвестная задача' ;;

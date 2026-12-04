@@ -18,6 +18,7 @@
 #   --vpn-server IP     адрес VPN-сервера, если не определяется сам (можно несколько раз)
 #   --vpn-process NAME  имя процесса VPN-клиента — по его соединениям определяется адрес сервера
 #   --vpn-restart CMD   команда перезапуска VPN для кнопки в веб-морде
+#   --vpn2-restart CMD  команда перезапуска дополнительного VPN после выбора его основным
 #   --web-pass PASS     пароль веб-морды (логин admin); без него — спросит или оставит прежний
 #   --web-port N        порт веб-морды (98)          --stub-port N   порт заглушки (8098)
 #   --hostname NAME     имя веб-морды в DNS роутера (razvilka.lan), --no-hostname — не создавать
@@ -45,7 +46,7 @@ die()    { c_error "$@"; exit 1; }
 
 ACTION=${1:-install}; [ $# -gt 0 ] && shift
 VPN_IF= ; ISP_IF= ; VPN_SERVERS= ; VPN_RESTART= ; VPN_PROCESS= ; HOSTNAME_LAN= ; ALIAS_IP= ; WEB_PASS= ; WEB_PORT= ; STUB_PORT=
-VPN2_IF= ; VPN2_SERVERS= ; VPN2_PROCESS=
+VPN2_IF= ; VPN2_SERVERS= ; VPN2_PROCESS= ; VPN2_RESTART=
 CONTACT= ; FAILMODE= ; KEEP_BIRD=0 ; YES=0 ; PURGE=0
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -54,6 +55,7 @@ while [ $# -gt 0 ]; do
         --no-vpn2) VPN2_IF=none ;;
         --vpn2-server) VPN2_SERVERS="$VPN2_SERVERS $2"; shift ;;
         --vpn2-process) VPN2_PROCESS=$2; shift ;;
+        --vpn2-restart) VPN2_RESTART=$2; shift ;;
         --isp-if) ISP_IF=$2; shift ;;
         --vpn-server) VPN_SERVERS="$VPN_SERVERS $2"; shift ;;
         --vpn-restart) VPN_RESTART=$2; shift ;;
@@ -128,9 +130,11 @@ vpn_init_scripts() {
         | grep -viE 'razvilka|foreign-vpn'
 }
 detect_restart() {
+    # При двух туннелях имя init-скрипта не указывает, какой интерфейс он обслуживает.
+    [ -z "$VPN2_IF" ] || return 0
     s=$(vpn_init_scripts)
     [ "$(echo "$s" | grep -c .)" = 1 ] || s=
-    [ -z "$VPN_RESTART" ] && [ -n "$s" ] && VPN_RESTART="/opt/etc/init.d/$s restart"
+    [ -z "$s" ] || detected_restart="/opt/etc/init.d/$s restart"
     # имя процесса клиента: из имени init-скрипта (S99foo -> foo), если такой процесс запущен
     if [ -z "$VPN_PROCESS" ] && [ -n "$s" ]; then
         n=$(echo "$s" | sed -E 's/^S[0-9]+//')
@@ -173,6 +177,7 @@ temp_routes_off() {
     TMP_ROUTES=
 }
 SRC=
+ROUTER_SCRIPT=$DIR/razvilka.sh
 SETUP_LOCKED=0
 LOG=/opt/var/log/razvilka.log
 INSTALL_TRANSACTION=0
@@ -329,7 +334,17 @@ install_file() {
     [ -s "$SRC/$1" ] && chmod "$3" "$SRC/$1" || die "файл пакета отсутствует: $1"
     printf '%s|%s\n' "$1" "$2" >> "$SRC/package" || die 'не удалось записать список файлов пакета'
 }
-run_router() { LOCK_HELD=1 "$DIR/razvilka.sh" "$@"; }
+run_router() { LOCK_HELD=1 "$ROUTER_SCRIPT" "$@"; }
+select_cleanup_runtime() {
+    ROUTER_SCRIPT=$DIR/razvilka.sh
+    # В ранней сборке DNS команда stop могла очистить чужую таблицу 1009.
+    if grep -q '^    dns-protect)' "$ROUTER_SCRIPT" && ! grep -q '^    dns-clear)' "$ROUTER_SCRIPT"; then
+        [ -n "$SRC" ] || unpack
+        [ -f "$SRC/cleanup.sh" ] || cp "$SRC/razvilka.sh" "$SRC/cleanup.sh" || return 1
+        chmod 700 "$SRC/cleanup.sh" || return 1
+        ROUTER_SCRIPT=$SRC/cleanup.sh
+    fi
+}
 run_web() { LOCK_HELD=1 /opt/etc/init.d/S81razvilka-web "$@" 8>&-; }
 
 install_router_step() {
@@ -354,7 +369,7 @@ rollback_install() {
     failed=0
     [ ! -x /opt/etc/init.d/S81razvilka-web ] || run_web stop >/dev/null 2>&1
     if [ -x "$DIR/razvilka.sh" ] && [ "$NEW_RUNTIME" = 1 ]; then
-        for cmd in stop device-clear-rules ai-off 'ipv6-block off' alias-off; do run_router $cmd >/dev/null 2>&1 || failed=1; done
+        for cmd in 'stop cleanup' device-clear-rules ai-off dns-clear 'ipv6-block off' alias-off; do run_router $cmd >/dev/null 2>&1 || failed=1; done
     fi
     while IFS= read -r dst; do
         old_file=$SRC/original$dst
@@ -372,9 +387,11 @@ rollback_install() {
     if [ "$BIRD_TABLE" = 1 ]; then /opt/etc/init.d/S02bird-table start 8>&- || failed=1; fi
     if [ "${BIRD_SERVICE:-0}" = 1 ]; then /opt/etc/init.d/S70bird start 8>&- || failed=1; fi
     if [ -x "$DIR/razvilka.sh" ]; then
+        select_cleanup_runtime || return 1
         if [ "$WAS_ENABLED" = 1 ]; then run_router start >/dev/null 2>&1 || failed=1
         elif grep -q '^    device-apply)' "$DIR/razvilka.sh"; then
             run_router device-apply >/dev/null 2>&1 && run_router ai-apply >/dev/null 2>&1 || failed=1
+            if grep -q '^    dns-apply)' "$DIR/razvilka.sh"; then run_router dns-apply >/dev/null 2>&1 || failed=1; fi
             if [ -f "$DIR/ipv6_block" ]; then run_router ipv6-block on >/dev/null 2>&1 || failed=1; fi
         fi
     fi
@@ -386,6 +403,8 @@ do_install() {
     [ "$(id -u)" = 0 ] || die "запускать от root"
     [ -x /opt/bin/opkg ] || die "нет Entware (/opt/bin/opkg)"
     echo "Razvilka $VERSION — установка"
+    # Пока скачиваются пакеты, из панели могли выбрать другой основной VPN.
+    previous_ifaces=$(sed -n '/^VPN_IF=/p; /^VPN2_IF=/p; /^ISP_IF=/p' "$DIR/razvilka.conf" 2>/dev/null)
     DEFAULT_IPV6=0; [ -f "$DIR/razvilka.conf" ] || DEFAULT_IPV6=1
     WAS_ENABLED=1
     if [ ! -f "$DIR/razvilka.conf" ] && [ -f /opt/foreign-vpn/fvpn.conf ]; then
@@ -398,8 +417,6 @@ do_install() {
 
     detect_vpn; detect_isp
     [ -z "$VPN2_IF" ] && VPN2_IF=$(sed -n 's/^VPN2_IF="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$DIR/razvilka.conf" 2>/dev/null | tail -1)
-    [ -z "$VPN2_SERVERS" ] && VPN2_SERVERS=$(sed -n 's/^VPN2_SERVERS_EXTRA="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$DIR/razvilka.conf" 2>/dev/null | tail -1)
-    [ -z "$VPN2_PROCESS" ] && VPN2_PROCESS=$(sed -n 's/^VPN2_PROCESS="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$DIR/razvilka.conf" 2>/dev/null | tail -1)
     [ "$VPN2_IF" = none ] && VPN2_IF=
     ask "Дополнительный VPN-интерфейс (пусто — не использовать)" "$VPN2_IF"; VPN2_IF=$REPLY
     ask "VPN-интерфейс" "${VPN_IF:-opkgtun0}"; VPN_IF=$REPLY
@@ -444,12 +461,14 @@ do_install() {
     unpack
 
     lock_setup
+    current_ifaces=$(sed -n '/^VPN_IF=/p; /^VPN2_IF=/p; /^ISP_IF=/p' "$DIR/razvilka.conf" 2>/dev/null)
+    [ "$current_ifaces" = "$previous_ifaces" ] || die 'во время подготовки изменились сетевые интерфейсы в настройках Развилки; повторите установку с новым выбором VPN'
     if [ -f "$DIR/razvilka.conf" ]; then
         WAS_ENABLED=0; [ ! -f "$DIR/enabled" ] || WAS_ENABLED=1
         DEFAULT_IPV6=0
     fi
     install_files
-    for f in razvilka.conf lighttpd.conf enabled .service-stopped ai_protect ipv6_block failmode contact.txt web.users csrf.token lists/direct.list lists/vpn.list stub/index.html; do
+    for f in razvilka.conf lighttpd.conf enabled .service-stopped ai_protect ipv6_block dns_direct servers.last failmode contact.txt web.users csrf.token lists/direct.list lists/vpn.list stub/index.html; do
         save_original "$DIR/$f"
     done
     save_original /opt/etc/crontab
@@ -463,7 +482,8 @@ do_install() {
     # остановить старое, если есть (правила снимутся, списки и настройки останутся).
     # До переноса Bird: старая версия при stop включала обратно antifilter.
     if [ -x "$DIR/razvilka.sh" ]; then
-        if ! run_router stop >/dev/null 2>&1 && grep -q '^stop_main()' "$DIR/razvilka.sh"; then
+        select_cleanup_runtime || die 'не удалось подготовить остановку прежней версии'
+        if ! run_router stop cleanup >/dev/null 2>&1 && grep -q '^stop_main()' "$DIR/razvilka.sh"; then
             die 'не удалось остановить прежнюю Razvilka'
         fi
         # Версии до 2026.11.24 возвращают из stop rc=1 даже при успешной остановке
@@ -484,6 +504,7 @@ do_install() {
         mv -f "$SRC/$source" "$dest" || die "не удалось установить $dest"
     done < "$SRC/package"
     NEW_RUNTIME=1
+    ROUTER_SCRIPT=$DIR/razvilka.sh
     rm -f /opt/etc/ndm/netfilter.d/50-razvilka.sh || die 'не удалось убрать старый хук'
     # короткая команда: razvilka status. Чужой файл с тем же именем не трогаем
     if { [ -e /opt/bin/razvilka ] || [ -L /opt/bin/razvilka ]; } && [ "$(readlink /opt/bin/razvilka 2>/dev/null)" != "$DIR/razvilka.sh" ]; then
@@ -503,12 +524,41 @@ do_install() {
     OLD_HOSTNAME=$(old HOSTNAME_LAN); OLD_ALIAS_IP=$(old ALIAS_IP); OLD_LAN_IP=$(old LAN_IP)
     [ -z "$WEB_PORT" ] && WEB_PORT=$(old WEB_PORT); [ -z "$WEB_PORT" ] && WEB_PORT=98
     [ -z "$STUB_PORT" ] && STUB_PORT=$(old STUB_PORT); [ -z "$STUB_PORT" ] && STUB_PORT=8098
-    [ -z "$VPN_SERVERS" ] && VPN_SERVERS=$(old VPN_SERVERS_EXTRA)
-    [ -z "$VPN_RESTART" ] && VPN_RESTART=$(old VPN_RESTART)
-    [ -z "$VPN_PROCESS" ] && VPN_PROCESS=$(old VPN_PROCESS)
+    old_primary=$(old VPN_IF); old_secondary=$(old VPN2_IF)
+    if [ -s "$DIR/servers.last" ]; then
+        run_router vpn-cache-migrate "${old_primary:-opkgtun0}" || die 'не удалось сохранить адрес прежнего VPN-сервера'
+    fi
+    saved_role() {
+        [ -n "$1" ] || return 0
+        case "$1" in "$old_primary") echo VPN ;; "$old_secondary") echo VPN2 ;; esac
+    }
+    primary_role=$(saved_role "$VPN_IF"); secondary_role=$(saved_role "$VPN2_IF")
+    if [ -n "$primary_role" ]; then
+        [ -n "$VPN_SERVERS" ] || VPN_SERVERS=$(old "${primary_role}_SERVERS_EXTRA")
+        [ -n "$VPN_PROCESS" ] || VPN_PROCESS=$(old "${primary_role}_PROCESS")
+    fi
+    if [ -n "$secondary_role" ]; then
+        [ -n "$VPN2_SERVERS" ] || VPN2_SERVERS=$(old "${secondary_role}_SERVERS_EXTRA")
+        [ -n "$VPN2_PROCESS" ] || VPN2_PROCESS=$(old "${secondary_role}_PROCESS")
+    fi
+    restart_setting() {
+        # Сохраняем shell-кавычки команды из уже установленного конфига при смене роли.
+        if [ -n "$1" ] && [ -z "$2" ]; then
+            saved=$(sed -n "s/^${1}_RESTART=//p" "$DIR/razvilka.conf" | tail -1)
+            if [ -n "$saved" ]; then printf '%s\n' "$saved"; return; fi
+        fi
+        printf '"%s"\n' "$(printf '%s' "${2:-${3:-}}" | sed 's/["`$\\]/\\&/g')"
+    }
+    case "$VPN_RESTART$VPN2_RESTART" in *'
+'*) die 'укажите команду перезапуска VPN одной строкой' ;; esac
+    detected_restart=
     detect_restart
+    primary_restart=$(restart_setting "$primary_role" "$VPN_RESTART" "$detected_restart")
+    secondary_restart=$(restart_setting "$secondary_role" "$VPN2_RESTART")
     LAN_IF=$(old LAN_IF); [ -n "$LAN_IF" ] || LAN_IF=br+
     CAPTIVE_STUB=$(old CAPTIVE_STUB); [ -z "$CAPTIVE_STUB" ] && CAPTIVE_STUB=0
+    DIRECT_COUNTRIES=$(old DIRECT_COUNTRIES); [ -z "$DIRECT_COUNTRIES" ] && DIRECT_COUNTRIES=ru
+    case "$DIRECT_COUNTRIES" in ru|ru+by|by) ;; *) c_warn "неизвестный профиль DIRECT_COUNTRIES=$DIRECT_COUNTRIES, использую ru"; DIRECT_COUNTRIES=ru ;; esac
     if [ -z "$HOSTNAME_LAN" ]; then
         if grep -q '^HOSTNAME_LAN=' "$DIR/razvilka.conf" 2>/dev/null; then
             HOSTNAME_LAN=${OLD_HOSTNAME:-none}
@@ -535,14 +585,17 @@ VPN_IF="$VPN_IF"
 VPN2_IF="$VPN2_IF"
 VPN2_SERVERS_EXTRA="$(echo $VPN2_SERVERS)"
 VPN2_PROCESS="$VPN2_PROCESS"
+VPN2_RESTART=$secondary_restart
 ISP_IF="$ISP_IF"
 LAN_IF="$LAN_IF"
 LAN_IP="$LAN_IP"
 WEB_PORT="$WEB_PORT"
 STUB_PORT="$STUB_PORT"
 VPN_SERVERS_EXTRA="$(echo $VPN_SERVERS)"
-VPN_RESTART="$VPN_RESTART"
+VPN_RESTART=$primary_restart
 VPN_PROCESS="$VPN_PROCESS"
+# Страны прямого доступа: ru, ru+by или by
+DIRECT_COUNTRIES="$DIRECT_COUNTRIES"
 # 1 = заглушка при kill switch. ОСТОРОЖНО: iPhone/Mac при ней отключают через Wi‑Fi весь трафик
 CAPTIVE_STUB="$CAPTIVE_STUB"
 HOSTNAME_LAN="$HOSTNAME_LAN"
@@ -594,14 +647,15 @@ EOF
     if [ "$WAS_ENABLED" = 1 ]; then touch "$DIR/enabled"; else rm -f "$DIR/enabled"; fi || die 'не удалось сохранить состояние схемы'
     install_router_step 'не удалось создать страницу заглушки' stub
     if [ ! -s "$DIR/ru.cidr" ]; then
-        c_info "качаю список российских сетей"
-        install_router_step 'не удалось завершить обновление российских сетей и маршрутов' update
+        c_info "качаю список сетей для профиля $DIRECT_COUNTRIES"
+        install_router_step 'не удалось обновить список стран и применить маршруты' update
     fi
     if [ "$WAS_ENABLED" = 1 ]; then
         install_router_step 'не удалось запустить маршрутизацию' start
     else
         install_router_step 'не удалось применить правила устройств' device-apply
         install_router_step 'не удалось применить AI-защиту' ai-apply
+        install_router_step 'не удалось применить DNS-защиту' dns-apply
         if [ -f "$DIR/ipv6_block" ]; then install_router_step 'не удалось применить IPv6-блокировку' ipv6-block on; fi
     fi
     /opt/sbin/lighttpd -tt -f "$DIR/lighttpd.conf" > /opt/tmp/razvilka-lighttpd.log 2>&1 \
@@ -642,13 +696,14 @@ do_uninstall() {
     if [ -d "$DIR" ] && have flock; then lock_setup; fi
     if [ ! -d "$DIR" ]; then c_info 'Razvilka уже удалена'; return 0; fi
     SAVED_FLAGS=
-    for flag in enabled ai_protect ipv6_block; do
+    for flag in enabled ai_protect ipv6_block dns_direct; do
         [ ! -f "$DIR/$flag" ] || SAVED_FLAGS="$SAVED_FLAGS $flag"
     done
     RESTORE_UNINSTALL_PREFS=1
     CLEANUP_FAILED=0
     if [ -x "$DIR/razvilka.sh" ]; then
-        if ! run_router stop >/dev/null 2>&1 && grep -q '^stop_main()' "$DIR/razvilka.sh"; then CLEANUP_FAILED=1; fi
+        select_cleanup_runtime || die 'не удалось подготовить снятие правил'
+        if ! run_router stop cleanup >/dev/null 2>&1 && grep -q '^stop_main()' "$DIR/razvilka.sh"; then CLEANUP_FAILED=1; fi
         # rc старых версий ненадёжен (см. do_install) — проверяем факт остановки
         [ -f "$DIR/enabled" ] && CLEANUP_FAILED=1
         if grep -q '^    device-clear-rules)' "$DIR/razvilka.sh"; then
@@ -657,12 +712,15 @@ do_uninstall() {
         if grep -q '^    ai-off)' "$DIR/razvilka.sh"; then
             run_router ai-off >/dev/null 2>&1 || CLEANUP_FAILED=1
         fi
+        if grep -q '^    dns-clear)' "$ROUTER_SCRIPT"; then
+            run_router dns-clear >/dev/null 2>&1 || CLEANUP_FAILED=1
+        fi
         if grep -q '^    ipv6-block)' "$DIR/razvilka.sh"; then
             run_router ipv6-block off >/dev/null 2>&1 || CLEANUP_FAILED=1
         fi
     fi
     [ "$CLEANUP_FAILED" = 0 ] || die 'не удалось снять правила Razvilka; файлы оставлены, повторите удаление после завершения активной операции'
-    if have ip && ip rule show | grep -E '^300(16|17|20|22):.*lookup (1019|1020|1022|103[0-6])' >/dev/null; then
+    if have ip && ip rule show | grep -E '^300(16|17|20|22):.*lookup (1019|1020|1022|103[0-8])' >/dev/null; then
         die 'в ядре остались правила Razvilka; файлы не удалены, устраните причину и повторите'
     fi
     if have ip6tables && ip6tables -C FORWARD -i 'br+' -j RAZVILKA_IP6 2>/dev/null; then

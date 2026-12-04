@@ -1,5 +1,5 @@
 #!/bin/sh
-# Razvilka — весь иностранный трафик через VPN, российский напрямую, с kill switch.
+# Razvilka — внешний трафик через VPN, сети выбранных стран напрямую, с kill switch.
 # Ставится инсталлятором (razvilka-setup.sh), настройки — /opt/razvilka/razvilka.conf.
 #
 # Порядок правил маршрутизации (первое совпадение выигрывает):
@@ -7,17 +7,20 @@
 #   30017 -> table 1019   AI-защита: VPN metric 10 + постоянный prohibit metric 100
 #   30020 -> table 1020   ручные списки: lists/direct.list (напрямую), lists/vpn.list (через VPN);
 #                         записи — домен, IP, подсеть или автономная система (AS13238)
-#   30022 -> table 1022   сети РФ напрямую, VPN-сервер напрямую, локальное как есть, остальное -> VPN
+#   30022 -> table 1022   выбранные страны и VPN-сервер напрямую, локальное как есть, остальное -> VPN
 #
 # Когда VPN упал (файл failmode, переключается в веб-морде):
 #   kill   — kill switch: зарубежное с устройств не пускаем напрямую. HTTP (порт 80)
 #            заворачиваем на страницу-заглушку, остальное (HTTPS и т.п.) сразу сбрасываем.
-#            Трафик самого роутера (DNS, переподключение VPN) идёт напрямую.
+#            Трафик для переподключения VPN идёт напрямую; DoH имеет отдельную fail-closed таблицу.
 #   direct — отпускаем зарубежное напрямую.
 #
 #   razvilka.sh start | stop          включить / выключить основную схему (AI-защита независима)
 #   razvilka.sh ai-on | ai-off        fail-closed защита Claude Code / ChatGPT
-#   razvilka.sh update                перекачать список сетей РФ и перестроить
+#   razvilka.sh update                перекачать список сетей выбранных стран и перестроить
+#   razvilka.sh countries ru|ru+by|by  выбрать страны прямого доступа
+#   razvilka.sh vpn-select secondary   поменять основной и дополнительный VPN ролями
+#   razvilka.sh dns-protect on|off     запретить/разрешить прямой DNS при сбое VPN
 #   razvilka.sh lists                 перечитать ручные списки (домены -> IP, AS -> подсети), раз в час
 #   razvilka.sh lists refresh         то же, но подсети AS скачать заново (не ждать суток)
 #   razvilka.sh why IP                из какой записи ручного списка взялся адрес
@@ -46,6 +49,7 @@ load_router_config() {
     VPN2_IF=
     VPN2_SERVERS_EXTRA=
     VPN2_PROCESS=
+    VPN2_RESTART=
     ISP_IF=eth3
     LAN_IF='br+'             # все бриджи: домашняя и гостевая сети
     LAN_IP=192.168.1.1
@@ -58,10 +62,9 @@ load_router_config() {
     CAPTIVE_STUB=0           # 1 = при kill switch подменять http на зарубежное страницей-заглушкой. ОСТОРОЖНО:
                              # iPhone/Mac принимают её за «вход в сеть» и перестают пускать через Wi‑Fi ВЕСЬ трафик
     VPN_RESTART=""           # команда перезапуска VPN для кнопки в веб-морде
+    DIRECT_COUNTRIES=ru       # ru | ru+by | by
     [ ! -f "$DIR/razvilka.conf" ] || . "$DIR/razvilka.conf"
 }
-load_router_config || exit 1
-
 TABLE=1022
 PRIO=30022
 FORCE_TABLE=1020
@@ -91,7 +94,7 @@ SET=razvilka_direct          # ipset для правила заглушки (с�
 LISTS=$DIR/lists
 DIRECT_LIST=$LISTS/direct.list
 VPN_LIST=$LISTS/vpn.list
-RU_LIST=$DIR/ru.cidr
+RU_LIST=$DIR/ru.cidr          # объединённый список DIRECT_COUNTRIES; имя файла сохранено для совместимости
 ASN_DIR=$DIR/asn           # кэш подсетей автономных систем (AS13238.cidr)
 ASN_TTL=86400              # обновлять раз в сутки
 ASN_API="https://stat.ripe.net/data/announced-prefixes/data.json?resource="
@@ -105,8 +108,28 @@ TEST_UNTIL=$DIR/killtest_until
 CONTACT=$DIR/contact.txt
 LOG=/opt/var/log/razvilka.log
 
-SOURCES="https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
-https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt"
+country_profile() {
+    case "${DIRECT_COUNTRIES:-ru}" in ru|ru+by|by) echo "${DIRECT_COUNTRIES:-ru}" ;; *) return 1 ;; esac
+}
+country_label() {
+    case "$1" in ru) echo 'Россия' ;; by) echo 'Беларусь' ;; ru+by) echo 'Россия + Беларусь' ;; *) return 1 ;; esac
+}
+country_code() {
+    case "$1" in ru) echo 'РФ' ;; by) echo 'BY' ;; ru+by) echo 'RU+BY' ;; *) return 1 ;; esac
+}
+country_min() {
+    case "$1" in ru) echo 3000 ;; by) echo 50 ;; *) return 1 ;; esac
+}
+country_min_total() {
+    case "$1" in ru) echo 3000 ;; by) echo 50 ;; ru+by) echo 3050 ;; *) return 1 ;; esac
+}
+country_sources() {
+    case "$1" in
+        ru) printf '%s\n' 'https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone' 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt' ;;
+        by) printf '%s\n' 'https://www.ipdeny.com/ipblocks/data/aggregated/by-aggregated.zone' 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/by/ipv4-aggregated.txt' ;;
+        *) return 1 ;;
+    esac
+}
 
 # Не трогаем локальное и служебное: throw -> поиск продолжается в main.
 PRIVATE="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
@@ -229,16 +252,35 @@ valid_public_prefix() {
 # Адреса VPN-сервера — должны идти напрямую, иначе петля. Источники:
 # соединения процесса VPN-клиента (VPN_PROCESS), endpoints AmneziaWG/WireGuard, VPN_SERVERS_EXTRA.
 # Последние найденные запоминаются: когда VPN лежит, соединения нет, а адрес всё равно нужен.
+migrate_vpn_cache() (
+    iface=${1:-}
+    case "$iface" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.+-]*) return 1 ;; esac
+    [ -f "$DIR/servers.last" ] || return 0
+    [ "$iface" = "$VPN_IF" ] || { log 'не удалось привязать кэш VPN: основной интерфейс изменился'; return 1; }
+    cache="$DIR/servers.$iface.last"
+    # Не перезаписываем более свежие адреса, найденные одновременным status-kv.
+    [ -f "$cache" ] || ln "$DIR/servers.last" "$cache" || [ -f "$cache" ] || return 1
+    rm -f "$DIR/servers.last"
+)
+
 vpn_servers() {
     ifn=${1:-$VPN_IF}; extra=${2-$VPN_SERVERS_EXTRA}; proc=${3-$VPN_PROCESS}
-    cache=$DIR/servers.last; [ "$ifn" = "$VPN_IF" ] || cache=$DIR/servers.$ifn.last
+    cache=$DIR/servers.$ifn.last
     live=$({
         [ -n "$proc" ] && netstat -tunp 2>/dev/null | awk -v p="/$proc" 'index($NF, p) == 1 || index($NF, p) > 0 {split($5, a, ":"); print a[1]}'
         for t in awg wg; do
             command -v $t >/dev/null 2>&1 && $t show "$ifn" endpoints 2>/dev/null | awk '{print $2}' | cut -d: -f1
         done
     } | grep -E "$IPV4" | grep -vE '^(0\.|127\.|10\.|192\.168\.)' | sort -u)
-    [ -n "$live" ] && echo "$live" > "$cache"
+    if [ -n "$live" ] && [ "$live" != "$(cat "$cache" 2>/dev/null)" ]; then
+        # status и lookup могут выполняться одновременно с watchdog.
+        tmp_cache=$(mktemp "$cache.XXXXXXXX") && {
+            printf '%s\n' "$live" > "$tmp_cache" && mv -f "$tmp_cache" "$cache" || rm -f "$tmp_cache"
+        }
+    elif [ ! -f "$cache" ] && [ "$ifn" = "$VPN_IF" ]; then
+        # Обновление с 1.0.2: до первой смены ролей legacy-файл относится к основному VPN.
+        cache=$DIR/servers.last
+    fi
     { [ -n "$live" ] && echo "$live" || cat "$cache" 2>/dev/null
       for s in $extra; do echo "$s"; done
     } | grep -E "$IPV4" | sort -u
@@ -251,26 +293,97 @@ tunnel_ok() {
     ping -I "$ifn" -c 2 -W 3 8.8.8.8 >/dev/null 2>&1
 }
 
-download() {
-    for u in $SOURCES; do
-        # сначала через туннель: провайдер может душить зарубежные хостинги
-        for via in "--interface $VPN_IF" ""; do
-            if curl -sfL -m 60 $via "$u" -o "$DIR/ru.new" 2>/dev/null; then
-                grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$DIR/ru.new" | sort -u > "$DIR/ru.clean"
-                n=$(wc -l < "$DIR/ru.clean")
-                if [ "$n" -gt 3000 ]; then
-                    mv "$DIR/ru.clean" "$RU_LIST"; rm -f "$DIR/ru.new"
-                    log "список РФ обновлён: $n сетей ($u)"
-                    return 0
+download() (
+    dest=${1:-$RU_LIST}
+    profile=$(country_profile) || { log "неизвестный профиль стран: $DIRECT_COUNTRIES"; return 1; }
+    trap 'rm -f "$DIR/countries.new" "$DIR/country.new" "$DIR/country.clean" "$DIR/ru.clean"' EXIT
+    : > "$DIR/countries.new" || return 1
+    for country in $(echo "$profile" | tr '+' ' '); do
+        country_done=0
+        minimum=$(country_min "$country")
+        for u in $(country_sources "$country"); do
+            # сначала через туннель: провайдер может душить зарубежные хостинги
+            for via in "--interface $VPN_IF" ""; do
+                if curl -sfL -m 60 $via "$u" -o "$DIR/country.new" 2>/dev/null; then
+                    awk '
+                        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && !seen[$0]++ {
+                            split($0,a,/[.\/]/)
+                            if (a[1]+0<=255 && a[2]+0<=255 && a[3]+0<=255 && a[4]+0<=255 && a[5]+0>=1 && a[5]+0<=32) print
+                        }' "$DIR/country.new" > "$DIR/country.clean" || return 1
+                    n=$(wc -l < "$DIR/country.clean") || return 1
+                    if [ "$n" -gt "$minimum" ]; then
+                        cat "$DIR/country.clean" >> "$DIR/countries.new" || { log 'не удалось записать объединённый список стран'; return 1; }
+                        country_done=1
+                        break 2
+                    fi
+                    log "источник $u вернул подозрительно мало ($n), пропускаю"
                 fi
-                log "источник $u вернул подозрительно мало ($n), пропускаю"
-            fi
+            done
         done
+        if [ "$country_done" != 1 ]; then
+            log "не удалось скачать список: $(country_label "$country"), оставляю старый"
+            return 1
+        fi
     done
-    rm -f "$DIR/ru.new" "$DIR/ru.clean"
-    log "не удалось скачать список РФ, оставляю старый"
-    return 1
+    sort -u "$DIR/countries.new" > "$DIR/ru.clean" || return 1
+    n=$(wc -l < "$DIR/ru.clean") || return 1
+    mv "$DIR/ru.clean" "$dest" || return 1
+    log "загружен список $(country_code "$profile"): $n сетей"
+    return 0
+)
+
+write_country_profile() {
+    awk -v profile="$1" '
+        BEGIN { done=0 }
+        /^DIRECT_COUNTRIES=/ { if (!done) print "DIRECT_COUNTRIES=\"" profile "\""; done=1; next }
+        { print }
+        END { if (!done) print "DIRECT_COUNTRIES=\"" profile "\"" }
+    ' "$DIR/razvilka.conf" > "$2"
 }
+
+countries_set() (
+    new=$1
+    country_label "$new" >/dev/null || { echo "профиль: ru|ru+by|by" >&2; exit 1; }
+    old=${DIRECT_COUNTRIES:-ru}
+    work=$(mktemp -d "$DIR/.countries.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    DIRECT_COUNTRIES=$new
+    routing_step 'не удалось загрузить список стран прямого доступа' download "$work/new.cidr" || exit 1
+    # При первой установке рабочего списка ещё нет. Сохраняем проверенные сети
+    # текущего профиля для повторной попытки, даже если не поднялся сам VPN.
+    if [ ! -s "$RU_LIST" ] && [ "$new" = "$old" ]; then
+        mv -f "$work/new.cidr" "$RU_LIST" && apply_country_routes
+        exit $?
+    fi
+    [ ! -e "$RU_LIST" ] || cp -p "$RU_LIST" "$work/old.cidr" || exit 1
+    if [ "$new" != "$old" ]; then
+        cp -p "$DIR/razvilka.conf" "$work/new.conf" && write_country_profile "$new" "$work/new.conf" || exit 1
+    fi
+    finish_country_change() {
+        result=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        if [ "$result" != 0 ] && [ ! -f "$work/new.cidr" ]; then
+            DIRECT_COUNTRIES=$old
+            if [ -f "$work/old.cidr" ]; then mv -f "$work/old.cidr" "$RU_LIST"; else rm -f "$RU_LIST"; fi &&
+                apply_country_routes || {
+                log "не удалось восстановить прежние маршруты стран; файлы операции в $work"
+                exit 1
+            }
+            log 'профиль стран не применён, прежние настройки восстановлены'
+        fi
+        rm -rf "$work"
+        exit "$result"
+    }
+    trap 'finish_country_change' EXIT
+    mv -f "$work/new.cidr" "$RU_LIST" && apply_country_routes || exit 1
+    # Конфиг становится виден другим вызовам только после применения таблиц.
+    trap '' HUP INT TERM
+    [ ! -f "$work/new.conf" ] || mv -f "$work/new.conf" "$DIR/razvilka.conf" || exit 1
+    log "профиль прямого доступа: $(country_label "$new")"
+    exit 0
+)
 
 build() {
     priority_available "$PRIO" "$TABLE" || return 1
@@ -317,7 +430,8 @@ build() {
 reconcile_routes() {
     table_routes "$2" > "$1.before" || return 1
     # Сверяем ключи (префикс, metric), чтобы снять старые исключения и временный prohibit.
-    awk -v t="$2" '
+    # В общей таблице вызывающая сторона может ограничить очистку своими метриками.
+    awk -v t="$2" -v managed="${4:-}" '
         function key(p,m) { sub(/\/32$/, "", p); return p "|" m }
         FILENAME == ARGV[1] {
             prefix=($3 == "prohibit" || $3 == "throw" ? $4 : $3); metric=0
@@ -327,6 +441,7 @@ reconcile_routes() {
         NF {
             prefix=($1 == "prohibit" || $1 == "throw" ? $2 : $1); metric=0
             for (i=2;i<NF;i++) if ($i=="metric") metric=$(i+1)
+            if (managed != "" && !index(" " managed " ", " " metric " ")) next
             if (!(key(prefix,metric) in want)) print "route del " prefix " metric " metric " table " t
         }' "$1" "$1.before" > "$1.remove"
     cat "$1.remove" >> "$1" || return 1

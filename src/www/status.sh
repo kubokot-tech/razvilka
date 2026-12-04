@@ -18,6 +18,7 @@ esc() { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/
 fmt_bytes() { awk -v b="$1" 'BEGIN { if (b < 1000) printf "%d B", b; else if (b < 1000000) printf "%.1f КБ", b/1000; else if (b < 1000000000) printf "%.1f МБ", b/1000000; else printf "%.2f ГБ", b/1000000000 }'; }
 host=$(param host "${QUERY_STRING:-}" | tr -cd 'A-Za-z0-9.-' | head -c 253)
 eval "$($FVPN status-kv 2>/dev/null | grep -E '^[a-z][a-z0-9_]*=[A-Za-z0-9 .:/_+-]*$' | sed -E "s/^([a-z][a-z0-9_]*)=(.*)$/S_\1='\2'/")"
+case "${S_countries:-ru}" in by) country_code=BY ;; ru+by) country_code=RU+BY ;; *) country_code=RU ;; esac
 
 # «3 ч 22 мин», «5 мин», «2 дн 3 ч»
 dur() {
@@ -43,13 +44,13 @@ if [ "$S_enabled" != 1 ]; then
 elif [ "$S_killtest" = 1 ]; then
     st=warn; t="Идёт проверка блокировки"; d="Администратор временно включил ограничения на случай сбоя VPN. Дождитесь окончания проверки."
 elif [ "$S_tunnel" = 1 ] && [ "$S_rule" = 1 ]; then
-    st=ok; t="Основной VPN работает"; d="По общим правилам российские адреса доступны через провайдера, зарубежные — через VPN.${since:+ VPN работает с $since.}"
+    st=ok; t="Основной VPN работает"; d="По общим правилам сети $country_code доступны через провайдера, остальные адреса — через VPN.${since:+ VPN работает с $since.}"
 elif [ "$S_tunnel" = 1 ]; then
     st=warn; t="VPN отвечает, маршрут ещё не включён"; d="Роутер проверит маршрут снова в течение минуты. Если статус сохранится, обратитесь к администратору."
 elif [ "$S_kill" = 1 ]; then
     st=bad; t="VPN не работает"
     if [ "$S_failmode" = soft ]; then d="Включена блокировка с исключениями. Выбранные сети доступны через провайдера."; else d="Роутер блокирует зарубежные адреса, для которых требуется VPN."; fi
-    d="$d Сайты на российских адресах могут открываться частично, если загружают данные через VPN.${since:+ VPN не работает с $since${ago:+ ($ago)}.}"
+    d="$d Сайты на адресах $country_code могут открываться частично, если загружают данные через VPN.${since:+ VPN не работает с $since${ago:+ ($ago)}.}"
 elif [ "${S_fails:-0}" -lt 2 ] 2>/dev/null; then
     st=warn; t="VPN не отвечает"; d="Роутер повторит проверку через минуту. Выбранный режим при сбое — «$mode»."
 else
@@ -113,10 +114,11 @@ h2{font-size:14px;color:var(--mut);margin:18px 0 8px;font-weight:600;text-transf
 <div class="tile"><div class="k">VPN</div><div class="v">$([ "$S_tunnel" = 1 ] && echo "работает" || echo "не работает")${ago:+ · $ago}</div></div>
 <div class="tile"><div class="k">Если VPN не работает</div><div class="v">$mode</div></div>
 $([ "$S_ai_active" = 1 ] && echo '<div class="tile"><div class="k">Claude Code / ChatGPT</div><div class="v">защита адресов включена</div></div>')
+$([ "$S_dns_protect" = 1 ] && printf '<div class="tile"><div class="k">DNS роутера · 1.1.1.1 и 9.9.9.9</div><div class="v">%s</div></div>\n' "$([ "$S_dns_active" = 1 ] && echo 'выход через провайдера закрыт' || echo 'защита не подтверждена')")
 $([ "$S_ipv6_blocked" = 1 ] && echo '<div class="tile"><div class="k">Внешний IPv6</div><div class="v">заблокирован</div></div>')
 <div class="tile"><div class="k">VPN · получено / отправлено</div><div class="v">$(fmt_bytes "${S_vpn_rx_bytes:-0}") / $(fmt_bytes "${S_vpn_tx_bytes:-0}")</div></div>
 <div class="tile"><div class="k">Последняя проверка</div><div class="v">${checked:-—}${checked:+ назад}</div></div>
-<div class="tile"><div class="k">Список российских сетей</div><div class="v">${S_ru_date:-—}</div></div>
+<div class="tile"><div class="k">Список сетей $country_code</div><div class="v">${S_ru_date:-—}</div></div>
 </div>
 <section class="lookup" id="check" aria-labelledby="lookup-title">
 <h2 id="lookup-title">Проверка маршрута</h2>
@@ -158,7 +160,7 @@ if [ -n "$host" ]; then
                 case "$tbl" in
                     1037|1038) why="Для устройства выбран прямой маршрут по умолчанию." ;;
                     1020) why="Для адреса задано ручное правило «Напрямую»." ;;
-                    1022) if [ "$(g ru)" = 1 ]; then why="Российская сеть из списка прямой маршрутизации."; else why="Для адреса действует прямой маршрут."; fi ;;
+                    1022) if [ "$(g ru)" = 1 ]; then why="Сеть $country_code из списка прямой маршрутизации."; else why="Для адреса действует прямой маршрут."; fi ;;
                     *) why="Роутер направляет соединение через провайдера." ;;
                 esac
             else

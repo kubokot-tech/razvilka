@@ -8,9 +8,11 @@ api.openai.com
 auth.openai.com
 auth0.openai.com
 chat.openai.com
+ios.chat.openai.com
 chatgpt.com
 www.chatgpt.com
 ws.chatgpt.com
+ab.chatgpt.com
 platform.openai.com
 cdn.platform.openai.com
 cdn.openaimerge.com
@@ -83,46 +85,57 @@ ai_refresh() {
     mv "$DIR/ai.failed.new" "$AI_FAILED"
     date +%s > "$DIR/ai.refreshed"
 }
-ai_ok() {
+ai_ok() (
     ai_is_on || return 1
     rule_status "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || return 1
     routes=$(table_routes "$AI_TABLE") || return 1
-    printf '%s\n' "$routes" | awk '
-        FILENAME == ARGV[1] { if (NF) { sub(/\/32$/, "", $1); want[$1]=1; required=1 }; next }
-        $1 == "prohibit" { sub(/\/32$/, "", $2); delete want[$2] }
-        END { if (!required) exit 1; for (p in want) exit 1 }
+    printf '%s\n' "$routes" | awk -v mode="${1:-protected}" -v iface="$VPN_IF" '
+        FILENAME == ARGV[1] {
+            if (NF) { sub(/\/32$/, "", $1); required[$1]=1; count++ }
+            next
+        }
+        NF {
+            deny=($1 == "prohibit"); prefix=(deny ? $2 : $1); sub(/\/32$/, "", prefix)
+            if (!(prefix in required)) next
+            dev=""; metric=""
+            for (i=2;i<NF;i++) {
+                if ($i=="dev") dev=$(i+1)
+                if ($i=="metric") metric=$(i+1)
+            }
+            if (deny && metric==100) blocked[prefix]=1
+            else if (!deny && dev==iface && metric==10 && mode!="blocked") live[prefix]=1
+            else invalid=1
+        }
+        END {
+            if (!count || invalid) exit 1
+            for (prefix in required)
+                if (!(prefix in blocked) || (mode=="live" && !(prefix in live))) exit 1
+        }
     ' "$AI_RESOLVED" -
-}
+)
 ai_apply() {
     ai_is_on || return 0
+    priority_available "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || ai_refresh
     [ -s "$AI_RESOLVED" ] || { log 'AI-защита: нет адресов для защиты'; return 1; }
-    {
-        # Запасной prohibit не зависит от VPN-интерфейса: при его удалении VPN-маршрут
-        # исчезает из ядра, а запрет остаётся и не даёт провалиться в таблицу main.
-        awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED"
-        if ip link show "$VPN_IF" >/dev/null 2>&1; then
-            awk '{print "route replace " $1 " dev '"$VPN_IF"' metric 10 table '"$AI_TABLE"'"}' "$AI_RESOLVED"
-        fi
-    } > "$DIR/ai.batch"
-    awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED" > "$DIR/ai.fallback.batch"
-    batch_apply "$DIR/ai.batch" 'AI-защита: ошибка ip -batch; перехожу на prohibit' "$DIR/ai.fallback.batch" || return 1
-    rule_ensure $AI_PRIO $AI_TABLE || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
+    # Запреты устанавливаются до маршрутов туннеля и сохраняются при его удалении.
+    awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED" > "$DIR/ai.fallback.batch" || return 1
+    cp "$DIR/ai.fallback.batch" "$DIR/ai.batch" || return 1
+    ai_mode=blocked
+    if ip link show "$VPN_IF" >/dev/null 2>&1; then
+        ai_mode=live
+        awk -v dev="$VPN_IF" -v t="$AI_TABLE" '{print "route replace " $1 " dev " dev " metric 10 table " t}' "$AI_RESOLVED" >> "$DIR/ai.batch" || return 1
+    fi
+    if ! reconcile_routes "$DIR/ai.batch" "$AI_TABLE" 'AI-защита: ошибка ip -batch; перехожу на prohibit' '10 100'; then
+        # После частичного batch в таблице могут оставаться маршруты через прежний VPN.
+        reconcile_routes "$DIR/ai.fallback.batch" "$AI_TABLE" 'AI-защита: не удалось оставить только prohibit' '10 100' || return 1
+        ai_mode=blocked
+    fi
+    rule_ensure "$AI_PRIO" "$AI_TABLE" || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
     flush_cache
-    ai_ok || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
-    routes=$(table_routes "$AI_TABLE") || return 1
-    printf '%s\n' "$routes" | awk '
-        FILENAME == ARGV[1] { sub(/\/32$/, "", $1); keep[$1]=1; next }
-        NF { p=($1 == "prohibit" ? $2 : $1); sub(/\/32$/, "", p)
-             if (!(p in keep) && !seen[p]++) print p }
-    ' "$AI_RESOLVED" - > "$DIR/ai.routes.stale" || return 1
-    while read -r p; do
-        [ -n "$p" ] || continue
-        ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
-        ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
-    done < "$DIR/ai.routes.stale"
-    flush_cache
+    ai_ok "$ai_mode" || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
+    [ "${1:-}" != live ] || [ "$ai_mode" = live ]
 }
 ai_off() {
     rc=0

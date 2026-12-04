@@ -31,15 +31,27 @@ window.addEventListener('pageshow', function runChecks(event) {
         check(power && power.getBoundingClientRect().bottom < innerHeight, 'power button below the fold');
         check(document.querySelector('.hero').contains(power), 'power control outside status');
         check(document.documentElement.scrollWidth <= innerWidth, 'horizontal overflow');
+        const vpn = document.querySelector('select[name="vpn_if"]');
+        check(vpn && !vpn.disabled && vpn.value === 'opkgtun0', 'missing primary interface selection');
+        vpn.closest('details').querySelector('summary').click();
+        vpn.focus();
+        check(document.activeElement === vpn, 'VPN selector is not focusable after opening settings');
+        check(Array.from(vpn.labels).some(label => label.textContent.trim()), 'unlabelled VPN selector');
+        const bounds = vpn.getBoundingClientRect();
+        check(innerWidth <= 600 && bounds.width > 0 && bounds.left >= 0 && bounds.right <= innerWidth,
+            'VPN selector clipped at mobile width');
+        vpn.value = 'nwg1';
         for (const [selector, key, value] of [
             ['.power-control button', 'action', 'stop'],
             ['button[value="device_delete"]', 'action', 'device_delete'],
-            ['button[name="add_google"]', 'add_google', '1']
+            ['button[name="add_google"]', 'add_google', '1'],
+            ['form[aria-labelledby="vpn-role-title"] button[type="submit"]', 'vpn_if', 'nwg1']
         ]) {
             const button = document.querySelector(selector);
             button.form.requestSubmit(button);
             const first = attempts.pop();
             check(!first.blocked && first.data.get(key) === value, 'lost submitter: ' + value);
+            if (key === 'vpn_if') check(first.data.get('action') === 'vpn_select_save', 'missing VPN action');
             check(!toast.hidden && button.form.getAttribute('aria-busy') === 'true', 'missing feedback');
             button.form.requestSubmit(button);
             check(attempts.pop().blocked, 'duplicate submitted');

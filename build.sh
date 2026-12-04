@@ -19,7 +19,7 @@ mkdir -p dist
 tmp=$(mktemp -d dist/.build.XXXXXXXX)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-cat src/lib/core.sh src/lib/lock.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/modules.sh"
+cat src/lib/core.sh src/lib/lock.sh src/lib/ipv6.sh src/lib/ai.sh src/lib/dns.sh src/lib/vpn.sh src/lib/devices.sh src/lib/lists.sh src/lib/kill.sh src/lib/web.sh src/lib/neighbors.sh src/lib/backup.sh src/lib/main.sh > "$tmp/modules.sh"
 sed "s/@VERSION@/$VERSION/g" "$tmp/modules.sh" > "$tmp/razvilka.sh"
 for f in setup.sh install.sh src/lib/*.sh "$tmp/razvilka.sh" src/www/*.sh src/init/* src/cron-*; do sh -n "$f"; done
 cp -R src "$tmp/src"

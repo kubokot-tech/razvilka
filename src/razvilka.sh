@@ -1,5 +1,5 @@
 #!/bin/sh
-# Razvilka — весь иностранный трафик через VPN, российский напрямую, с kill switch.
+# Razvilka — внешний трафик через VPN, сети выбранных стран напрямую, с kill switch.
 # Ставится инсталлятором (razvilka-setup.sh), настройки — /opt/razvilka/razvilka.conf.
 #
 # Порядок правил маршрутизации (первое совпадение выигрывает):
@@ -7,17 +7,20 @@
 #   30017 -> table 1019   AI-защита: VPN metric 10 + постоянный prohibit metric 100
 #   30020 -> table 1020   ручные списки: lists/direct.list (напрямую), lists/vpn.list (через VPN);
 #                         записи — домен, IP, подсеть или автономная система (AS13238)
-#   30022 -> table 1022   сети РФ напрямую, VPN-сервер напрямую, локальное как есть, остальное -> VPN
+#   30022 -> table 1022   выбранные страны и VPN-сервер напрямую, локальное как есть, остальное -> VPN
 #
 # Когда VPN упал (файл failmode, переключается в веб-морде):
 #   kill   — kill switch: зарубежное с устройств не пускаем напрямую. HTTP (порт 80)
 #            заворачиваем на страницу-заглушку, остальное (HTTPS и т.п.) сразу сбрасываем.
-#            Трафик самого роутера (DNS, переподключение VPN) идёт напрямую.
+#            Трафик для переподключения VPN идёт напрямую; DoH имеет отдельную fail-closed таблицу.
 #   direct — отпускаем зарубежное напрямую.
 #
 #   razvilka.sh start | stop          включить / выключить основную схему (AI-защита независима)
 #   razvilka.sh ai-on | ai-off        fail-closed защита Claude Code / ChatGPT
-#   razvilka.sh update                перекачать список сетей РФ и перестроить
+#   razvilka.sh update                перекачать список сетей выбранных стран и перестроить
+#   razvilka.sh countries ru|ru+by|by  выбрать страны прямого доступа
+#   razvilka.sh vpn-select secondary   поменять основной и дополнительный VPN ролями
+#   razvilka.sh dns-protect on|off     запретить/разрешить прямой DNS при сбое VPN
 #   razvilka.sh lists                 перечитать ручные списки (домены -> IP, AS -> подсети), раз в час
 #   razvilka.sh lists refresh         то же, но подсети AS скачать заново (не ждать суток)
 #   razvilka.sh why IP                из какой записи ручного списка взялся адрес
@@ -30,7 +33,7 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
-RAZVILKA_VERSION='1.0.2'
+RAZVILKA_VERSION='1.1.0'
 if [ "${1:-}" = --version ]; then
     printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
     exit 0
@@ -46,6 +49,7 @@ load_router_config() {
     VPN2_IF=
     VPN2_SERVERS_EXTRA=
     VPN2_PROCESS=
+    VPN2_RESTART=
     ISP_IF=eth3
     LAN_IF='br+'             # все бриджи: домашняя и гостевая сети
     LAN_IP=192.168.1.1
@@ -58,10 +62,9 @@ load_router_config() {
     CAPTIVE_STUB=0           # 1 = при kill switch подменять http на зарубежное страницей-заглушкой. ОСТОРОЖНО:
                              # iPhone/Mac принимают её за «вход в сеть» и перестают пускать через Wi‑Fi ВЕСЬ трафик
     VPN_RESTART=""           # команда перезапуска VPN для кнопки в веб-морде
+    DIRECT_COUNTRIES=ru       # ru | ru+by | by
     [ ! -f "$DIR/razvilka.conf" ] || . "$DIR/razvilka.conf"
 }
-load_router_config || exit 1
-
 TABLE=1022
 PRIO=30022
 FORCE_TABLE=1020
@@ -91,7 +94,7 @@ SET=razvilka_direct          # ipset для правила заглушки (с�
 LISTS=$DIR/lists
 DIRECT_LIST=$LISTS/direct.list
 VPN_LIST=$LISTS/vpn.list
-RU_LIST=$DIR/ru.cidr
+RU_LIST=$DIR/ru.cidr          # объединённый список DIRECT_COUNTRIES; имя файла сохранено для совместимости
 ASN_DIR=$DIR/asn           # кэш подсетей автономных систем (AS13238.cidr)
 ASN_TTL=86400              # обновлять раз в сутки
 ASN_API="https://stat.ripe.net/data/announced-prefixes/data.json?resource="
@@ -105,8 +108,28 @@ TEST_UNTIL=$DIR/killtest_until
 CONTACT=$DIR/contact.txt
 LOG=/opt/var/log/razvilka.log
 
-SOURCES="https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone
-https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt"
+country_profile() {
+    case "${DIRECT_COUNTRIES:-ru}" in ru|ru+by|by) echo "${DIRECT_COUNTRIES:-ru}" ;; *) return 1 ;; esac
+}
+country_label() {
+    case "$1" in ru) echo 'Россия' ;; by) echo 'Беларусь' ;; ru+by) echo 'Россия + Беларусь' ;; *) return 1 ;; esac
+}
+country_code() {
+    case "$1" in ru) echo 'РФ' ;; by) echo 'BY' ;; ru+by) echo 'RU+BY' ;; *) return 1 ;; esac
+}
+country_min() {
+    case "$1" in ru) echo 3000 ;; by) echo 50 ;; *) return 1 ;; esac
+}
+country_min_total() {
+    case "$1" in ru) echo 3000 ;; by) echo 50 ;; ru+by) echo 3050 ;; *) return 1 ;; esac
+}
+country_sources() {
+    case "$1" in
+        ru) printf '%s\n' 'https://www.ipdeny.com/ipblocks/data/aggregated/ru-aggregated.zone' 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/ru/ipv4-aggregated.txt' ;;
+        by) printf '%s\n' 'https://www.ipdeny.com/ipblocks/data/aggregated/by-aggregated.zone' 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/by/ipv4-aggregated.txt' ;;
+        *) return 1 ;;
+    esac
+}
 
 # Не трогаем локальное и служебное: throw -> поиск продолжается в main.
 PRIVATE="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
@@ -229,16 +252,35 @@ valid_public_prefix() {
 # Адреса VPN-сервера — должны идти напрямую, иначе петля. Источники:
 # соединения процесса VPN-клиента (VPN_PROCESS), endpoints AmneziaWG/WireGuard, VPN_SERVERS_EXTRA.
 # Последние найденные запоминаются: когда VPN лежит, соединения нет, а адрес всё равно нужен.
+migrate_vpn_cache() (
+    iface=${1:-}
+    case "$iface" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.+-]*) return 1 ;; esac
+    [ -f "$DIR/servers.last" ] || return 0
+    [ "$iface" = "$VPN_IF" ] || { log 'не удалось привязать кэш VPN: основной интерфейс изменился'; return 1; }
+    cache="$DIR/servers.$iface.last"
+    # Не перезаписываем более свежие адреса, найденные одновременным status-kv.
+    [ -f "$cache" ] || ln "$DIR/servers.last" "$cache" || [ -f "$cache" ] || return 1
+    rm -f "$DIR/servers.last"
+)
+
 vpn_servers() {
     ifn=${1:-$VPN_IF}; extra=${2-$VPN_SERVERS_EXTRA}; proc=${3-$VPN_PROCESS}
-    cache=$DIR/servers.last; [ "$ifn" = "$VPN_IF" ] || cache=$DIR/servers.$ifn.last
+    cache=$DIR/servers.$ifn.last
     live=$({
         [ -n "$proc" ] && netstat -tunp 2>/dev/null | awk -v p="/$proc" 'index($NF, p) == 1 || index($NF, p) > 0 {split($5, a, ":"); print a[1]}'
         for t in awg wg; do
             command -v $t >/dev/null 2>&1 && $t show "$ifn" endpoints 2>/dev/null | awk '{print $2}' | cut -d: -f1
         done
     } | grep -E "$IPV4" | grep -vE '^(0\.|127\.|10\.|192\.168\.)' | sort -u)
-    [ -n "$live" ] && echo "$live" > "$cache"
+    if [ -n "$live" ] && [ "$live" != "$(cat "$cache" 2>/dev/null)" ]; then
+        # status и lookup могут выполняться одновременно с watchdog.
+        tmp_cache=$(mktemp "$cache.XXXXXXXX") && {
+            printf '%s\n' "$live" > "$tmp_cache" && mv -f "$tmp_cache" "$cache" || rm -f "$tmp_cache"
+        }
+    elif [ ! -f "$cache" ] && [ "$ifn" = "$VPN_IF" ]; then
+        # Обновление с 1.0.2: до первой смены ролей legacy-файл относится к основному VPN.
+        cache=$DIR/servers.last
+    fi
     { [ -n "$live" ] && echo "$live" || cat "$cache" 2>/dev/null
       for s in $extra; do echo "$s"; done
     } | grep -E "$IPV4" | sort -u
@@ -251,26 +293,97 @@ tunnel_ok() {
     ping -I "$ifn" -c 2 -W 3 8.8.8.8 >/dev/null 2>&1
 }
 
-download() {
-    for u in $SOURCES; do
-        # сначала через туннель: провайдер может душить зарубежные хостинги
-        for via in "--interface $VPN_IF" ""; do
-            if curl -sfL -m 60 $via "$u" -o "$DIR/ru.new" 2>/dev/null; then
-                grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$' "$DIR/ru.new" | sort -u > "$DIR/ru.clean"
-                n=$(wc -l < "$DIR/ru.clean")
-                if [ "$n" -gt 3000 ]; then
-                    mv "$DIR/ru.clean" "$RU_LIST"; rm -f "$DIR/ru.new"
-                    log "список РФ обновлён: $n сетей ($u)"
-                    return 0
+download() (
+    dest=${1:-$RU_LIST}
+    profile=$(country_profile) || { log "неизвестный профиль стран: $DIRECT_COUNTRIES"; return 1; }
+    trap 'rm -f "$DIR/countries.new" "$DIR/country.new" "$DIR/country.clean" "$DIR/ru.clean"' EXIT
+    : > "$DIR/countries.new" || return 1
+    for country in $(echo "$profile" | tr '+' ' '); do
+        country_done=0
+        minimum=$(country_min "$country")
+        for u in $(country_sources "$country"); do
+            # сначала через туннель: провайдер может душить зарубежные хостинги
+            for via in "--interface $VPN_IF" ""; do
+                if curl -sfL -m 60 $via "$u" -o "$DIR/country.new" 2>/dev/null; then
+                    awk '
+                        /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ && !seen[$0]++ {
+                            split($0,a,/[.\/]/)
+                            if (a[1]+0<=255 && a[2]+0<=255 && a[3]+0<=255 && a[4]+0<=255 && a[5]+0>=1 && a[5]+0<=32) print
+                        }' "$DIR/country.new" > "$DIR/country.clean" || return 1
+                    n=$(wc -l < "$DIR/country.clean") || return 1
+                    if [ "$n" -gt "$minimum" ]; then
+                        cat "$DIR/country.clean" >> "$DIR/countries.new" || { log 'не удалось записать объединённый список стран'; return 1; }
+                        country_done=1
+                        break 2
+                    fi
+                    log "источник $u вернул подозрительно мало ($n), пропускаю"
                 fi
-                log "источник $u вернул подозрительно мало ($n), пропускаю"
-            fi
+            done
         done
+        if [ "$country_done" != 1 ]; then
+            log "не удалось скачать список: $(country_label "$country"), оставляю старый"
+            return 1
+        fi
     done
-    rm -f "$DIR/ru.new" "$DIR/ru.clean"
-    log "не удалось скачать список РФ, оставляю старый"
-    return 1
+    sort -u "$DIR/countries.new" > "$DIR/ru.clean" || return 1
+    n=$(wc -l < "$DIR/ru.clean") || return 1
+    mv "$DIR/ru.clean" "$dest" || return 1
+    log "загружен список $(country_code "$profile"): $n сетей"
+    return 0
+)
+
+write_country_profile() {
+    awk -v profile="$1" '
+        BEGIN { done=0 }
+        /^DIRECT_COUNTRIES=/ { if (!done) print "DIRECT_COUNTRIES=\"" profile "\""; done=1; next }
+        { print }
+        END { if (!done) print "DIRECT_COUNTRIES=\"" profile "\"" }
+    ' "$DIR/razvilka.conf" > "$2"
 }
+
+countries_set() (
+    new=$1
+    country_label "$new" >/dev/null || { echo "профиль: ru|ru+by|by" >&2; exit 1; }
+    old=${DIRECT_COUNTRIES:-ru}
+    work=$(mktemp -d "$DIR/.countries.XXXXXX") || exit 1
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' HUP INT TERM
+    DIRECT_COUNTRIES=$new
+    routing_step 'не удалось загрузить список стран прямого доступа' download "$work/new.cidr" || exit 1
+    # При первой установке рабочего списка ещё нет. Сохраняем проверенные сети
+    # текущего профиля для повторной попытки, даже если не поднялся сам VPN.
+    if [ ! -s "$RU_LIST" ] && [ "$new" = "$old" ]; then
+        mv -f "$work/new.cidr" "$RU_LIST" && apply_country_routes
+        exit $?
+    fi
+    [ ! -e "$RU_LIST" ] || cp -p "$RU_LIST" "$work/old.cidr" || exit 1
+    if [ "$new" != "$old" ]; then
+        cp -p "$DIR/razvilka.conf" "$work/new.conf" && write_country_profile "$new" "$work/new.conf" || exit 1
+    fi
+    finish_country_change() {
+        result=$?
+        trap - EXIT
+        trap '' HUP INT TERM
+        if [ "$result" != 0 ] && [ ! -f "$work/new.cidr" ]; then
+            DIRECT_COUNTRIES=$old
+            if [ -f "$work/old.cidr" ]; then mv -f "$work/old.cidr" "$RU_LIST"; else rm -f "$RU_LIST"; fi &&
+                apply_country_routes || {
+                log "не удалось восстановить прежние маршруты стран; файлы операции в $work"
+                exit 1
+            }
+            log 'профиль стран не применён, прежние настройки восстановлены'
+        fi
+        rm -rf "$work"
+        exit "$result"
+    }
+    trap 'finish_country_change' EXIT
+    mv -f "$work/new.cidr" "$RU_LIST" && apply_country_routes || exit 1
+    # Конфиг становится виден другим вызовам только после применения таблиц.
+    trap '' HUP INT TERM
+    [ ! -f "$work/new.conf" ] || mv -f "$work/new.conf" "$DIR/razvilka.conf" || exit 1
+    log "профиль прямого доступа: $(country_label "$new")"
+    exit 0
+)
 
 build() {
     priority_available "$PRIO" "$TABLE" || return 1
@@ -317,7 +430,8 @@ build() {
 reconcile_routes() {
     table_routes "$2" > "$1.before" || return 1
     # Сверяем ключи (префикс, metric), чтобы снять старые исключения и временный prohibit.
-    awk -v t="$2" '
+    # В общей таблице вызывающая сторона может ограничить очистку своими метриками.
+    awk -v t="$2" -v managed="${4:-}" '
         function key(p,m) { sub(/\/32$/, "", p); return p "|" m }
         FILENAME == ARGV[1] {
             prefix=($3 == "prohibit" || $3 == "throw" ? $4 : $3); metric=0
@@ -327,6 +441,7 @@ reconcile_routes() {
         NF {
             prefix=($1 == "prohibit" || $1 == "throw" ? $2 : $1); metric=0
             for (i=2;i<NF;i++) if ($i=="metric") metric=$(i+1)
+            if (managed != "" && !index(" " managed " ", " " metric " ")) next
             if (!(key(prefix,metric) in want)) print "route del " prefix " metric " metric " table " t
         }' "$1" "$1.before" > "$1.remove"
     cat "$1.remove" >> "$1" || return 1
@@ -447,7 +562,8 @@ task_name() {
     case "$1" in
         watchdog) echo 'проверка VPN и маршрутов' ;;
         lists) echo 'обновление ручных списков' ;;
-        update) echo 'обновление российских подсетей' ;;
+        update) echo 'обновление списка стран' ;;
+        countries) echo 'смена профиля стран' ;;
         start|service-start) echo 'запуск маршрутизации' ;;
         stop|service-stop) echo 'остановка маршрутизации' ;;
         alias-on) echo 'проверка адреса веб-панели' ;;
@@ -468,6 +584,8 @@ task_name() {
         ai-on) echo 'включение AI-защиты' ;;
         ai-off) echo 'отключение AI-защиты' ;;
         ai-refresh|ai-apply) echo 'обновление маршрутов AI-защиты' ;;
+        dns-protect) echo 'настройка DNS-защиты' ;;
+        vpn-select) echo 'переключение основного VPN' ;;
         device-set|device-apply) echo 'применение правил устройств' ;;
         device-del|device-clear-rules) echo 'удаление правил устройств' ;;
         *) echo 'неизвестная задача' ;;
@@ -633,9 +751,11 @@ api.openai.com
 auth.openai.com
 auth0.openai.com
 chat.openai.com
+ios.chat.openai.com
 chatgpt.com
 www.chatgpt.com
 ws.chatgpt.com
+ab.chatgpt.com
 platform.openai.com
 cdn.platform.openai.com
 cdn.openaimerge.com
@@ -708,46 +828,57 @@ ai_refresh() {
     mv "$DIR/ai.failed.new" "$AI_FAILED"
     date +%s > "$DIR/ai.refreshed"
 }
-ai_ok() {
+ai_ok() (
     ai_is_on || return 1
     rule_status "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || return 1
     routes=$(table_routes "$AI_TABLE") || return 1
-    printf '%s\n' "$routes" | awk '
-        FILENAME == ARGV[1] { if (NF) { sub(/\/32$/, "", $1); want[$1]=1; required=1 }; next }
-        $1 == "prohibit" { sub(/\/32$/, "", $2); delete want[$2] }
-        END { if (!required) exit 1; for (p in want) exit 1 }
+    printf '%s\n' "$routes" | awk -v mode="${1:-protected}" -v iface="$VPN_IF" '
+        FILENAME == ARGV[1] {
+            if (NF) { sub(/\/32$/, "", $1); required[$1]=1; count++ }
+            next
+        }
+        NF {
+            deny=($1 == "prohibit"); prefix=(deny ? $2 : $1); sub(/\/32$/, "", prefix)
+            if (!(prefix in required)) next
+            dev=""; metric=""
+            for (i=2;i<NF;i++) {
+                if ($i=="dev") dev=$(i+1)
+                if ($i=="metric") metric=$(i+1)
+            }
+            if (deny && metric==100) blocked[prefix]=1
+            else if (!deny && dev==iface && metric==10 && mode!="blocked") live[prefix]=1
+            else invalid=1
+        }
+        END {
+            if (!count || invalid) exit 1
+            for (prefix in required)
+                if (!(prefix in blocked) || (mode=="live" && !(prefix in live))) exit 1
+        }
     ' "$AI_RESOLVED" -
-}
+)
 ai_apply() {
     ai_is_on || return 0
+    priority_available "$AI_PRIO" "$AI_TABLE" || return 1
     [ -s "$AI_RESOLVED" ] || ai_refresh
     [ -s "$AI_RESOLVED" ] || { log 'AI-защита: нет адресов для защиты'; return 1; }
-    {
-        # Запасной prohibit не зависит от VPN-интерфейса: при его удалении VPN-маршрут
-        # исчезает из ядра, а запрет остаётся и не даёт провалиться в таблицу main.
-        awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED"
-        if ip link show "$VPN_IF" >/dev/null 2>&1; then
-            awk '{print "route replace " $1 " dev '"$VPN_IF"' metric 10 table '"$AI_TABLE"'"}' "$AI_RESOLVED"
-        fi
-    } > "$DIR/ai.batch"
-    awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED" > "$DIR/ai.fallback.batch"
-    batch_apply "$DIR/ai.batch" 'AI-защита: ошибка ip -batch; перехожу на prohibit' "$DIR/ai.fallback.batch" || return 1
-    rule_ensure $AI_PRIO $AI_TABLE || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
+    # Запреты устанавливаются до маршрутов туннеля и сохраняются при его удалении.
+    awk '{print "route replace prohibit " $1 " metric 100 table '"$AI_TABLE"'"}' "$AI_RESOLVED" > "$DIR/ai.fallback.batch" || return 1
+    cp "$DIR/ai.fallback.batch" "$DIR/ai.batch" || return 1
+    ai_mode=blocked
+    if ip link show "$VPN_IF" >/dev/null 2>&1; then
+        ai_mode=live
+        awk -v dev="$VPN_IF" -v t="$AI_TABLE" '{print "route replace " $1 " dev " dev " metric 10 table " t}' "$AI_RESOLVED" >> "$DIR/ai.batch" || return 1
+    fi
+    if ! reconcile_routes "$DIR/ai.batch" "$AI_TABLE" 'AI-защита: ошибка ip -batch; перехожу на prohibit' '10 100'; then
+        # После частичного batch в таблице могут оставаться маршруты через прежний VPN.
+        reconcile_routes "$DIR/ai.fallback.batch" "$AI_TABLE" 'AI-защита: не удалось оставить только prohibit' '10 100' || return 1
+        ai_mode=blocked
+    fi
+    rule_ensure "$AI_PRIO" "$AI_TABLE" || { log 'AI-защита: не удалось добавить ip rule'; return 1; }
     flush_cache
-    ai_ok || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
-    routes=$(table_routes "$AI_TABLE") || return 1
-    printf '%s\n' "$routes" | awk '
-        FILENAME == ARGV[1] { sub(/\/32$/, "", $1); keep[$1]=1; next }
-        NF { p=($1 == "prohibit" ? $2 : $1); sub(/\/32$/, "", p)
-             if (!(p in keep) && !seen[p]++) print p }
-    ' "$AI_RESOLVED" - > "$DIR/ai.routes.stale" || return 1
-    while read -r p; do
-        [ -n "$p" ] || continue
-        ip route del "$p" metric 10 table $AI_TABLE 2>/dev/null
-        ip route del "$p" metric 100 table $AI_TABLE 2>/dev/null
-    done < "$DIR/ai.routes.stale"
-    flush_cache
+    ai_ok "$ai_mode" || { log 'AI-защита: маршруты не прошли проверку'; return 1; }
+    [ "${1:-}" != live ] || [ "$ai_mode" = live ]
 }
 ai_off() {
     rc=0
@@ -757,6 +888,269 @@ ai_off() {
     return "$rc"
 }
 
+# shellcheck shell=sh
+# Два IPv4 резолверов самого роутера. Протокол помечает наши /32 внутри таблицы.
+DNS_TABLE=1009
+DNS_PRIO=30015
+DNS_PROTO=242
+DNS_UPSTREAMS="1.1.1.1 9.9.9.9"
+DNS_DIRECT_FILE=$DIR/dns_direct
+DNS_OWNER=$DIR/.dns-owned
+
+dns_is_on() { [ ! -f "$DNS_DIRECT_FILE" ]; }
+
+# Возвращает «адрес интерфейс» или «адрес prohibit». Неизвестную форму сохраняем
+# как знак конфликта. ip-full может добавлять к корректной записи proto и scope.
+dns_route_keys() {
+    awk -v targets=" $DNS_UPSTREAMS " '
+        NF {
+            block=($1 == "prohibit"); addr=(block ? $2 : $1); sub(/\/32$/, "", addr)
+            dev=""; metric=""; via=0
+            for (i=1; i<NF; i++) {
+                if ($i == "dev") dev=$(i+1)
+                if ($i == "metric") metric=$(i+1)
+                if ($i == "via" || $i == "nexthop") via=1
+            }
+            if (index(targets, " " addr " ") && !via && ((block && metric == 100) || (!block && dev != "" && metric == 10)))
+                print addr, (block ? "prohibit" : dev)
+            else print "conflict"
+        }' | sort
+}
+
+dns_expected_keys() {
+    for dns_ip in $DNS_UPSTREAMS; do
+        echo "$dns_ip prohibit"
+        [ -z "$1" ] || echo "$dns_ip $1"
+    done | sort
+}
+
+# Оба приоритета и ссылки на таблицу проверяются до первой записи маршрутов.
+dns_rules_ok() (
+    count=0; prio=$DNS_PRIO
+    for ipn in $DNS_UPSTREAMS; do
+        if rule_status "$prio" "$DNS_TABLE" "to $ipn iif lo"; then
+            [ "$1" != empty ] || exit 1
+            count=$((count + 1))
+        else
+            [ "$?" = 1 ] && [ "$1" != active ] || exit 1
+        fi
+        prio=$((prio - 1))
+    done
+    # Ядро фильтрует по номеру таблицы, даже если iprule печатает имя из rt_tables.
+    # Любая лишняя ссылка (включая чужой приоритет) исключает захват таблицы.
+    selected=$(ip rule show table "$DNS_TABLE") || exit 1
+    [ "$(printf '%s\n' "$selected" | awk 'NF {n++} END {print n+0}')" = "$count" ]
+)
+
+# Первая тестовая сборка оставляла два ip-batch без proto. Принимаем таблицу
+# только если обе команды, оба правила и все маршруты совпали с теми файлами.
+dns_adopt_legacy() (
+    [ -s "$DIR/dns.batch" ] && [ -s "$DIR/dns.fallback.batch" ] || exit 1
+    guards=$(for ipn in $DNS_UPSTREAMS; do echo "route replace prohibit $ipn metric 100 table $DNS_TABLE"; done)
+    [ "$(cat "$DIR/dns.fallback.batch")" = "$guards" ] || exit 1
+    legacy_if=$(awk '$4=="dev"{print $5;exit}' "$DIR/dns.batch") || exit 1
+    case "$legacy_if" in *[!A-Za-z0-9_.+-]*) exit 1 ;; esac
+    legacy_batch=$(for ipn in $DNS_UPSTREAMS; do
+        echo "route replace prohibit $ipn metric 100 table $DNS_TABLE"
+        [ -z "$legacy_if" ] || echo "route replace $ipn dev $legacy_if metric 10 table $DNS_TABLE"
+    done)
+    [ "$(cat "$DIR/dns.batch")" = "$legacy_batch" ] || exit 1
+    dns_rules_ok active || exit 1
+    [ -n "$1" ] || exit 1
+    boot=$(ip route show table "$DNS_TABLE" proto boot) && tagged=$(ip route show table "$DNS_TABLE" proto "$DNS_PROTO") || exit 1
+    keys=$(printf '%s\n' "$1" | dns_route_keys)
+    [ "$(printf '%s\n%s\n' "$boot" "$tagged" | dns_route_keys)" = "$keys" ] || exit 1
+    # При исчезновении туннеля ядро уже могло снять обе записи через интерфейс.
+    if [ "$keys" != "$(dns_expected_keys "$legacy_if")" ]; then
+        [ "$keys" = "$(dns_expected_keys '')" ] || exit 1
+        legacy_if=
+    fi
+    for ipn in $DNS_UPSTREAMS; do
+        ip route replace prohibit "$ipn" proto "$DNS_PROTO" metric 100 table "$DNS_TABLE" || exit 1
+        [ -z "$legacy_if" ] || ip route replace "$ipn" dev "$legacy_if" proto "$DNS_PROTO" metric 10 table "$DNS_TABLE" || exit 1
+    done
+    touch "$DNS_OWNER"
+)
+
+dns_claim() (
+    rows=$(table_routes "$DNS_TABLE") || exit 1
+    if [ ! -f "$DNS_OWNER" ]; then
+        if [ -z "$rows" ]; then
+            dns_rules_ok empty && touch "$DNS_OWNER" && exit 0
+        else
+            dns_adopt_legacy "$rows" && exit 0
+        fi
+    elif dns_rules_ok partial; then
+        [ -n "$rows" ] || exit 0
+        # Фильтр proto принимает число даже при именованном протоколе в rt_protos.
+        ours=$(ip route show table "$DNS_TABLE" proto "$DNS_PROTO") || exit 1
+        keys=$(printf '%s\n' "$rows" | dns_route_keys)
+        if [ "$(printf '%s\n' "$ours" | dns_route_keys)" = "$keys" ] && ! printf '%s\n' "$keys" | grep -qx conflict; then exit 0; fi
+    fi
+    log "DNS-защита: таблица $DNS_TABLE или приоритеты 30014/30015 заняты чужими правилами или маршрутами"
+    exit 1
+)
+
+dns_ok() (
+    dns_is_on && [ -f "$DNS_OWNER" ] && dns_rules_ok active || exit 1
+    rows=$(table_routes "$DNS_TABLE") && [ -n "$rows" ] || exit 1
+    ours=$(ip route show table "$DNS_TABLE" proto "$DNS_PROTO") || exit 1
+    iface=
+    if ip link show "$VPN_IF" >/dev/null 2>&1; then iface=$VPN_IF; fi
+    [ "${1:-}" != live ] || [ -n "$iface" ] || exit 1
+    expected=$(dns_expected_keys "$iface")
+    [ "$(printf '%s\n' "$rows" | dns_route_keys)" = "$expected" ] &&
+        [ "$(printf '%s\n' "$ours" | dns_route_keys)" = "$expected" ]
+)
+
+# Удаляем только принадлежащие нам записи нужного типа. При сбое переключения
+# рабочие /32 прежнего VPN снимаются сначала, а запреты всё время остаются в ядре.
+dns_remove_routes() (
+    rows=$(table_routes "$DNS_TABLE") || exit 1
+    [ -n "$rows" ] || exit 0
+    ours=$(ip route show table "$DNS_TABLE" proto "$DNS_PROTO") || exit 1
+    printf '%s\n' "$ours" | dns_route_keys | while read -r ipn dev; do
+        case "$dev" in
+            '') continue ;;
+            prohibit) [ "$1" = all ] || continue
+                ip route del prohibit "$ipn" proto "$DNS_PROTO" metric 100 table "$DNS_TABLE" || exit 1 ;;
+            *) ip route del "$ipn" dev "$dev" proto "$DNS_PROTO" metric 10 table "$DNS_TABLE" || exit 1 ;;
+        esac
+    done
+)
+
+dns_apply() (
+    if ! dns_is_on; then dns_off; exit $?; fi
+    dns_ok "${1:-}" && exit 0
+    dns_claim || exit 1
+    for ipn in $DNS_UPSTREAMS; do
+        ip route replace prohibit "$ipn" proto "$DNS_PROTO" metric 100 table "$DNS_TABLE" || exit 1
+    done
+    dns_remove_routes live || exit 1
+    prio=$DNS_PRIO
+    for ipn in $DNS_UPSTREAMS; do
+        rule_ensure "$prio" "$DNS_TABLE" "to $ipn iif lo" || exit 1
+        prio=$((prio - 1))
+    done
+    if ! ip link show "$VPN_IF" >/dev/null 2>&1; then
+        flush_cache && dns_ok "${1:-}"
+        exit $?
+    fi
+    for ipn in $DNS_UPSTREAMS; do echo "route replace $ipn dev $VPN_IF proto $DNS_PROTO metric 10 table $DNS_TABLE"; done > "$DIR/dns.batch" || exit 1
+    if batch_apply "$DIR/dns.batch" 'DNS-защита: не удалось направить запросы через VPN'; then
+        flush_cache && dns_ok "${1:-}" && exit 0
+    fi
+    dns_remove_routes live && flush_cache || log 'DNS-защита: не удалось снять прежние маршруты через VPN'
+    log 'DNS-защита: не удалось применить маршруты выбранного VPN'
+    exit 1
+)
+
+dns_off() (
+    if [ ! -f "$DNS_OWNER" ]; then
+        # Без признаков предыдущей сборки таблица и правила нам не принадлежат.
+        [ -f "$DIR/dns.fallback.batch" ] || exit 0
+        rows=$(table_routes "$DNS_TABLE") || exit 1
+        if ! dns_adopt_legacy "$rows"; then
+            dns_rules_ok active || exit 0
+            log "DNS-защита: не удалось подтвердить владельца таблицы $DNS_TABLE"
+            exit 1
+        fi
+    fi
+    prio=$DNS_PRIO
+    for ipn in $DNS_UPSTREAMS; do
+        rule_remove "$prio" "$DNS_TABLE" "to $ipn iif lo" || exit 1
+        prio=$((prio - 1))
+    done
+    dns_remove_routes all && flush_cache && rm -f "$DNS_OWNER" "$DIR/dns.fallback.batch"
+)
+# shellcheck shell=sh
+
+swap_vpn_config() (
+    staged=$(mktemp "$DIR/.vpn-conf.XXXXXXXX") || exit 1
+    trap 'rm -f "$staged"' EXIT
+    cp -p "$DIR/razvilka.conf" "$staged" || exit 1
+    # Сохраняем исходное shell-экранирование команд перезапуска.
+    awk -v primary="$VPN_IF" -v secondary="$VPN2_IF" '
+        BEGIN {
+            count=split("IF SERVERS_EXTRA PROCESS RESTART", fields, " ")
+            for (i=1;i<=count;i++) {
+                values["VPN_" fields[i]]="\"\""; values["VPN2_" fields[i]]="\"\""
+            }
+            values["VPN_IF"]="\"" primary "\""; values["VPN2_IF"]="\"" secondary "\""
+        }
+        /^VPN2?_(IF|SERVERS_EXTRA|PROCESS|RESTART)=/ {
+            pos=index($0,"="); values[substr($0,1,pos-1)]=substr($0,pos+1); next
+        }
+        {print}
+        END {
+            for (i=1;i<=count;i++) {
+                p="VPN_" fields[i]; s="VPN2_" fields[i]
+                print p "=" values[s]; print s "=" values[p]
+            }
+        }
+    ' "$DIR/razvilka.conf" > "$staged" && mv -f "$staged" "$DIR/razvilka.conf"
+)
+
+apply_vpn_roles() {
+    # При откате пробуем восстановить каждую независимую таблицу даже при ошибке соседней.
+    vpn_roles_rc=0
+    ai_apply "${1:-}" || vpn_roles_rc=1
+    dns_apply "${1:-}" || vpn_roles_rc=1
+    device_apply || vpn_roles_rc=1
+    if scheme_running; then
+        build_force || vpn_roles_rc=1
+        if killtest_active; then
+            kill_on || vpn_roles_rc=1
+        elif tunnel_ok; then
+            if [ -f "$KILL_FLAG" ]; then
+                kill_off live || vpn_roles_rc=1
+            else
+                build && rule_on || vpn_roles_rc=1
+            fi
+        elif [ "${1:-}" = live ]; then
+            vpn_roles_rc=1
+        elif [ "$(failmode)" != direct ]; then
+            kill_on || vpn_roles_rc=1
+        else
+            rule_off || vpn_roles_rc=1
+        fi
+    fi
+    return "$vpn_roles_rc"
+}
+
+vpn_select() (
+    case "$1" in
+        primary) exit 0 ;;
+        secondary) [ -n "$VPN2_IF" ] || { echo 'дополнительный VPN не настроен' >&2; exit 1; } ;;
+        interface)
+            [ -n "${2:-}" ] || exit 1
+            [ "$2" != "$VPN_IF" ] || exit 0
+            [ "$2" = "$VPN2_IF" ] || { echo 'интерфейс больше не настроен как VPN' >&2; exit 1; } ;;
+        *) echo "usage: $0 vpn-select primary|secondary|interface IF" >&2; exit 1 ;;
+    esac
+    if ! tunnel_ok "$VPN2_IF"; then
+        log "не удалось переключить основной VPN: $VPN2_IF не отвечает"
+        exit 1
+    fi
+    migrate_vpn_cache "$VPN_IF" || exit 1
+    if (
+        prev=$VPN_IF; VPN_IF=$VPN2_IF; VPN2_IF=$prev
+        prev=$VPN_SERVERS_EXTRA; VPN_SERVERS_EXTRA=$VPN2_SERVERS_EXTRA; VPN2_SERVERS_EXTRA=$prev
+        prev=$VPN_PROCESS; VPN_PROCESS=$VPN2_PROCESS; VPN2_PROCESS=$prev
+        apply_vpn_roles live
+    ) && swap_vpn_config; then
+        flush_flows
+        log "основной VPN: $VPN2_IF; дополнительный: $VPN_IF"
+        exit 0
+    fi
+    if apply_vpn_roles; then
+        flush_flows
+        log 'переключение VPN отменено, прежние маршруты восстановлены'
+    else
+        log 'не удалось восстановить все маршруты после сбоя переключения VPN'
+    fi
+    exit 1
+)
 # shellcheck shell=sh
 # ---------- политики отдельных устройств ----------
 
@@ -892,7 +1286,7 @@ EOF
         servers=
         [ "$selected_ok" = 1 ] && servers=$(vpn_servers "$ifn" "$extra" "$proc")
         [ "$selected_ok" = 1 ] && [ -z "$servers" ] && selected_ok=0
-        [ "$kind" = vpn-all ] || { [ -s "$RU_LIST" ] || download || log 'устройства: список РФ недоступен, российское для VPN-устройств тоже будет заблокировано'; }
+        [ "$kind" = vpn-all ] || { [ -s "$RU_LIST" ] || download || log 'устройства: список стран недоступен, сети прямого доступа для VPN-устройств тоже будут заблокированы'; }
     fi
     {
         echo "route replace prohibit default metric 100 table $t"
@@ -1185,7 +1579,7 @@ force_off() {
 KILL_PRIO=30019
 CAPTIVE_CHAIN=RAZVILKA_CAPTIVE
 
-# ipset «не трогать заглушкой»: сети РФ + «напрямую» + VPN-сервер + DNS + частные сети.
+# ipset «не трогать заглушкой»: выбранные страны + «напрямую» + VPN-сервер + DNS + частные сети.
 # Нужен только для одного правила nat (tcp/80 на зарубежные адреса -> заглушка): IP служебных адресов
 # проверки интернета (captive.apple.com, connectivitycheck.gstatic.com...) меняются постоянно, списком
 # конкретных IP их не поймать. Блокирует при этом маршрутизация, не iptables.
@@ -1196,19 +1590,23 @@ build_set() {
         for p in $PRIVATE; do echo "add ${SET}_tmp $p -exist"; done
         for r in $RESOLVERS; do echo "add ${SET}_tmp $r -exist"; done
         for v in $(vpn_servers); do echo "add ${SET}_tmp $v -exist"; done
-        awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$RU_LIST"
-        [ -f "$DIR/direct.resolved" ] && awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$DIR/direct.resolved"
-    } > "$DIR/ipset.restore"
-    ipset create $SET hash:net maxelem 131072 -exist
+        awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$RU_LIST" || return 1
+        [ ! -f "$DIR/direct.resolved" ] || awk '{print "add '"${SET}"'_tmp " $1 " -exist"}' "$DIR/direct.resolved"
+    } > "$DIR/ipset.restore" || return 1
+    ipset create $SET hash:net maxelem 131072 -exist || return 1
     ipset restore < "$DIR/ipset.restore" && ipset swap ${SET}_tmp $SET && ipset destroy ${SET}_tmp
 }
 
 captive_on() {
     [ "$CAPTIVE_STUB" = 1 ] || { captive_off; return 0; }
     command -v ipset >/dev/null 2>&1 || return 0
-    # пустой или битый набор = заглушка перехватила бы и российские http-сайты — тогда без заглушки
+    # пустой или битый набор = заглушка перехватила бы HTTP-сайты выбранных стран — тогда без заглушки
+    minimum=$(country_min_total "$DIRECT_COUNTRIES") || return 1
+    [ "$minimum" -le 1000 ] || minimum=1000
+    if [ ! -s "$RU_LIST" ] || [ "$(wc -l < "$RU_LIST")" -le "$minimum" ]; then
+        log "заглушка: в списке стран подозрительно мало сетей — без неё"; captive_off; return 0
+    fi
     build_set || { log "заглушка: не собрался ipset — без неё"; captive_off; return 0; }
-    [ "$(grep -c '^add' "$DIR/ipset.restore")" -gt 1000 ] || { log "заглушка: в наборе подозрительно мало сетей — без неё"; captive_off; return 0; }
     iptables -t nat -N $CAPTIVE_CHAIN 2>/dev/null
     iptables -t nat -F $CAPTIVE_CHAIN
     # У телевизора с прямым выходом HTTP к зарубежному видеосерверу тоже идёт по политике устройства.
@@ -1264,7 +1662,7 @@ kill_on() {
         [ "$kill_mode" = soft ] && [ -n "$wan_route" ] && [ -f "$DIR/allow.resolved" ] \
             && isp_prefix_routes "$wan_route" "$TABLE" "$DIR/allow.resolved"
         # публичные DNS — напрямую: иначе устройства с «зашитым» DNS (Android, Chromecast, ноутбуки)
-        # потеряют и российские сайты
+        # потеряют и сайты выбранных стран
         [ -n "$wan_route" ] && for r in $RESOLVERS; do echo "route replace $r $wan_route table $TABLE"; done
         [ -f "$DIR/vpn.resolved" ] && grep -vxF -f "$DIR/direct.resolved" "$DIR/vpn.resolved" 2>/dev/null \
             | awk -v t="$FORCE_TABLE" '{print "route replace prohibit " $1 " table " t}'
@@ -1422,6 +1820,7 @@ watchdog() {
     fi
     device_apply || watchdog_rc=1
     ai_apply || watchdog_rc=1
+    dns_apply || watchdog_rc=1
     if killtest_active; then
         kill_on || watchdog_rc=1
         return "$watchdog_rc"
@@ -1551,7 +1950,12 @@ doctor() {
         doctor_ok 'основная схема выключена'
     fi
     n=$(lines "$RU_LIST")
-    [ "$n" -gt 3000 ] && doctor_ok "сетей РФ в списке: $n" || doctor_warn "список сетей РФ отсутствует или подозрительно мал: $n"
+    if profile=$(country_profile); then
+        minimum=$(country_min_total "$profile")
+        [ "$n" -gt "$minimum" ] && doctor_ok "профиль $(country_label "$profile"), сетей в списке: $n" || doctor_warn "список $(country_label "$profile") отсутствует или подозрительно мал: $n"
+    else
+        doctor_fail "неизвестный профиль DIRECT_COUNTRIES: $DIRECT_COUNTRIES"
+    fi
     if ai_is_on; then
         ai_ok && doctor_ok "AI-защита активна: $(wc -l < "$AI_RESOLVED") адресов и подсетей" || doctor_fail 'AI-защита включена, но применена не полностью'
     else
@@ -1584,7 +1988,16 @@ doctor() {
     else
         doctor_ok "панель слушает только $LAN_IP:$WEB_PORT"
     fi
-    [ -n "$(resolve chatgpt.com | head -1)" ] && doctor_ok 'DNS разрешает chatgpt.com' || doctor_warn 'DNS не может разрешить chatgpt.com'
+    if dns_is_on; then
+        dns_ok && doctor_ok "для запросов роутера к $DNS_UPSTREAMS установлен запрет выхода через провайдера" || doctor_fail "не удалось подтвердить DNS-маршруты к $DNS_UPSTREAMS"
+    else
+        doctor_warn "для $DNS_UPSTREAMS действуют обычные маршруты роутера"
+    fi
+    [ -n "$(resolve chatgpt.com | head -1)" ] && doctor_ok 'локальный DNS разрешает chatgpt.com' || doctor_warn 'локальный DNS не может разрешить chatgpt.com'
+    dig +short +time=3 +tries=1 example.com A @1.1.1.1 2>/dev/null | grep -E "$IPV4" >/dev/null \
+        && doctor_ok '1.1.1.1 ответил на DNS-запрос' || doctor_warn 'нет DNS-ответа от 1.1.1.1'
+    curl -sf -m 6 -o /dev/null -H 'accept: application/dns-json' 'https://1.1.1.1/dns-query?name=example.com&type=A' 2>/dev/null \
+        && doctor_ok 'DNS-over-HTTPS через 1.1.1.1 отвечает' || doctor_warn 'DNS-over-HTTPS через 1.1.1.1 недоступен'
     return "$DOCTOR_FAIL"
 }
 
@@ -1600,7 +2013,12 @@ status_kv() {
     echo "routes=$(table_count $TABLE)"
     echo "ru=$(lines "$RU_LIST")"
     echo "ru_date=$(date -r "$RU_LIST" '+%F %H:%M' 2>/dev/null)"
+    profile=$(country_profile 2>/dev/null) || profile=invalid
+    echo "countries=$profile"
+    echo "dns_protect=$(dns_is_on && echo 1 || echo 0)"
+    echo "dns_active=$(dns_ok && echo 1 || echo 0)"
     echo "vpn_if=$VPN_IF"
+    echo "vpn_restart_available=$([ -n "$VPN_RESTART" ] && echo 1 || echo 0)"
     echo "vpn2_if=$VPN2_IF"
     echo "vpn2_tunnel=$([ -n "$VPN2_IF" ] && tunnel_ok "$VPN2_IF" && echo 1 || echo 0)"
     echo "vpn_rx_bytes=$(traffic_bytes "$VPN_IF" | cut -d'|' -f1)"
@@ -1680,7 +2098,7 @@ neighbors() {
 
 TAR_BIN=${TAR_BIN:-/opt/bin/tar}
 BACKUP_DIR=$DIR/backups
-BACKUP_FILES='razvilka.conf devices.conf failmode contact.txt web.users csrf.token ai_protect ipv6_block enabled kill-allow.presets lists/direct.list lists/vpn.list lists/kill-allow.list'
+BACKUP_FILES='razvilka.conf devices.conf failmode contact.txt web.users csrf.token ai_protect ipv6_block enabled dns_direct kill-allow.presets lists/direct.list lists/vpn.list lists/kill-allow.list'
 BACKUP_REQUIRED='razvilka.conf failmode web.users csrf.token lists/direct.list lists/vpn.list'
 
 # Все пути заданы константами пакета. Запись через rename сохраняет прежний файл при ошибке копирования.
@@ -1750,7 +2168,12 @@ restore_unpack() (
 restore_validate_conf() {
     # Старые архивы могут содержать произвольную команду перезапуска, уже разрешённую
     # локальным администратором. Из нового архива разрешаем только штатный init restart.
-    TRUSTED_RESTART="$VPN_RESTART" awk '
+    TRUSTED_PRIMARY="$VPN_IF" TRUSTED_SECONDARY="$VPN2_IF" TRUSTED_RESTART="$VPN_RESTART" TRUSTED_RESTART2="$VPN2_RESTART" awk '
+        function allowed_restart(iface, cmd) {
+            return cmd=="" || cmd ~ /^\/opt\/etc\/init\.d\/S[0-9][0-9][A-Za-z0-9_-]+ restart$/ ||
+                (iface!="" && ((iface==ENVIRON["TRUSTED_PRIMARY"] && cmd==ENVIRON["TRUSTED_RESTART"]) ||
+                (iface==ENVIRON["TRUSTED_SECONDARY"] && cmd==ENVIRON["TRUSTED_RESTART2"])))
+        }
         function ipv4(s, a,i) {
             if (split(s,a,".")!=4) return 0
             for (i=1;i<=4;i++) if (a[i]!~/^[0-9]+$/ || a[i]>255) return 0
@@ -1764,10 +2187,21 @@ restore_validate_conf() {
             if (q=="\"" || q==sprintf("%c",39)) {
                 if (length(v)<2 || substr(v,length(v))!=q) exit 1
                 v=substr(v,2,length(v)-2)
-                if (index(v,q) || (q=="\"" && v ~ /[$`\\]/)) exit 1
+                if ((k=="VPN_RESTART" || k=="VPN2_RESTART") && q=="\"") {
+                    decoded=""
+                    for (i=1;i<=length(v);i++) {
+                        ch=substr(v,i,1)
+                        if (ch=="\\") {
+                            ch=substr(v,++i,1)
+                            if (ch=="" || !index("\\\"$`",ch)) exit 1
+                        } else if (ch=="\"" || ch=="$" || ch=="`") exit 1
+                        decoded=decoded ch
+                    }
+                    v=decoded
+                } else if (index(v,q) || (q=="\"" && v ~ /[$`\\]/)) exit 1
             } else if (v !~ /^[A-Za-z0-9_.:\/@+-]*$/) exit 1
-            if (k=="VPN_RESTART") {
-                if (v!="" && v!=ENVIRON["TRUSTED_RESTART"] && v !~ /^\/opt\/etc\/init\.d\/S[0-9][0-9][A-Za-z0-9_-]+ restart$/) exit 1
+            if (k=="VPN_RESTART" || k=="VPN2_RESTART") {
+                fields[k]=v
             } else if (k=="LAN_IP" || k=="ALIAS_IP") {
                 if (!(k=="ALIAS_IP" && v=="") && (!ipv4(v) || v=="0.0.0.0")) exit 1
             } else if (k=="VPN_SERVERS_EXTRA" || k=="VPN2_SERVERS_EXTRA") {
@@ -1776,10 +2210,17 @@ restore_validate_conf() {
                 if (v!~/^[0-9]+$/ || v+0<1 || v+0>65535) exit 1
             } else if (k=="CAPTIVE_STUB") {
                 if(v!="0" && v!="1") exit 1
+            } else if (k=="DIRECT_COUNTRIES") {
+                if(v!="ru" && v!="ru+by" && v!="by") exit 1
             } else if (k ~ /^(LAN_IF|VPN_IF|ISP_IF|VPN2_IF|VPN_PROCESS|VPN2_PROCESS|HOSTNAME_LAN)$/) {
                 if (v=="" && k ~ /^(LAN_IF|VPN_IF|ISP_IF)$/) exit 1
                 if (v!="" && v!~/^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/) exit 1
+                fields[k]=v
             } else exit 1
+        }
+        END {
+            if (!allowed_restart(fields["VPN_IF"],fields["VPN_RESTART"]) ||
+                !allowed_restart(fields["VPN2_IF"],fields["VPN2_RESTART"])) exit 1
         }
     ' "$1"
 }
@@ -1815,13 +2256,14 @@ $(restore_web_values "$previous")
 EOF
     old_lan_if=$(DIR=$previous; load_router_config && printf '%s' "$LAN_IF") || exit 1
     load_router_config || exit 1
-    rm -f "$DIR/devices.state" || exit 1
+    rm -f "$STATE" "$DIR/devices.state" || exit 1
     if [ -f "$ENABLED" ]; then
         start_main || exit 1
     elif [ -f "$previous/enabled" ]; then
         stop_main || exit 1
     else
         device_apply || exit 1
+        dns_apply || exit 1
     fi
     if ai_is_on; then
         if [ ! -f "$ENABLED" ]; then ai_refresh && ai_apply || exit 1; fi
@@ -1862,12 +2304,23 @@ restore_settings() (
         echo 'restore: архив неполон или содержит недопустимые настройки' >&2; exit 1
     }
     restore_files=$BACKUP_FILES
+    new_profile=$(DIR=$work/new; load_router_config && country_profile) || exit 1
+    if [ "$new_profile" != "$(country_profile)" ] || [ ! -s "$RU_LIST" ]; then
+        # Старые архивы содержат профиль, но не CIDR. Скачиваем до смены
+        # работающих настроек; сам список участвует в том же откате, что конфиг.
+        DIRECT_COUNTRIES="$new_profile" download "$work/new/ru.cidr" || {
+            echo "restore: не удалось подготовить список сетей для $new_profile" >&2
+            exit 1
+        }
+        restore_files="$restore_files ru.cidr"
+    fi
     [ ! -f "$work/new/lighttpd.conf" ] || restore_files="$restore_files lighttpd.conf"
     settings_copy "$DIR" "$work/old" $restore_files || exit 1
     # Старый конфиг веб-сервера нужен и для сравнения при обновлении со старой версии.
     if [ -f "$DIR/lighttpd.conf" ] && [ ! -f "$work/old/lighttpd.conf" ]; then
         cp "$DIR/lighttpd.conf" "$work/old/lighttpd.conf" || exit 1
     fi
+    migrate_vpn_cache "$VPN_IF" || exit 1
     restore_finish() {
         result=$?
         trap - EXIT HUP INT TERM
@@ -1916,6 +2369,7 @@ start_main() {
     routing_step 'не удалось применить правила устройств' device_apply || start_rc=1
     routing_step 'не удалось обновить адреса AI-защиты' ai_refresh || start_rc=1
     routing_step 'не удалось применить AI-защиту' ai_apply || start_rc=1
+    routing_step 'не удалось применить DNS-защиту' dns_apply || start_rc=1
     if tunnel_ok; then
         if [ -f "$KILL_FLAG" ]; then
             routing_step 'не удалось восстановить маршруты после kill switch' kill_off || return 1
@@ -1934,6 +2388,21 @@ start_main() {
     fi
     return "$start_rc"
 }
+apply_country_routes() {
+    # При смене списка за одну секунду mtime может остаться тем же. Сторожу
+    # также придётся перестроить основную таблицу, если сейчас VPN недоступен.
+    rm -f "$STATE" "$DIR/devices.state" || return 1
+    if scheme_running; then
+        if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || return 1
+        elif tunnel_ok; then
+            routing_step 'не удалось собрать основную таблицу маршрутов' build || return 1
+            routing_step 'не удалось включить правило основной таблицы' rule_on || return 1
+        elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || return 1
+        else routing_step 'не удалось отключить правило основной таблицы' rule_off || return 1; fi
+    fi
+    routing_step 'не удалось применить правила устройств' device_apply || return 1
+}
+
 stop_main() {
     stop_rc=0
     [ "${1:-}" = service ] || rm -f "$ENABLED"
@@ -1947,6 +2416,7 @@ stop_main() {
     ipv6_block_on || stop_rc=1
     device_apply || stop_rc=1
     ai_apply || stop_rc=1
+    if [ "${1:-}" != cleanup ]; then dns_apply || stop_rc=1; fi
     log "основная схема выключена; политики устройств и AI-защита сохраняют своё состояние"
     return "$stop_rc"
 }
@@ -1955,6 +2425,8 @@ case "$1" in
     status|status-kv|lookup|why|presets|doctor|neighbors|netfilter|'') ;;
     *) lock_acquire "$1" || exit $? ;;
 esac
+# Параметры могли измениться, пока команда панели ждала flock.
+load_router_config || exit 1
 
 case "$1" in
     neighbors)
@@ -1972,6 +2444,32 @@ case "$1" in
             off) rm -f "$IPV6_BLOCK_FILE"; ipv6_block_off && log 'внешний IPv6 разрешён' ;;
             *) echo "usage: $0 ipv6-block on|off"; exit 1 ;;
         esac
+        ;;
+    vpn-select)
+        vpn_select "${2:-}" "${3:-}"
+        ;;
+    vpn-cache-migrate)
+        migrate_vpn_cache "${2:-}"
+        ;;
+    dns-protect)
+        case "$2" in
+            on) rm -f "$DNS_DIRECT_FILE" && dns_apply && log 'Включена защита маршрутов роутера к 1.1.1.1 и 9.9.9.9' ;;
+            off)
+                if dns_is_on; then
+                    touch "$DNS_DIRECT_FILE" || exit 1
+                    dns_off || { rm -f "$DNS_DIRECT_FILE" && dns_apply; exit 1; }
+                else
+                    dns_off || exit 1
+                fi
+                log 'Выключена защита маршрутов роутера к 1.1.1.1 и 9.9.9.9' ;;
+            *) echo "usage: $0 dns-protect on|off"; exit 1 ;;
+        esac
+        ;;
+    dns-apply)
+        dns_apply
+        ;;
+    dns-clear)
+        dns_off
         ;;
     device-set)
         device_set "$2" "$3" "${4:-}" "${5:-}" "${6:-}"
@@ -2010,18 +2508,13 @@ case "$1" in
         start_main
         ;;
     stop)
-        stop_main
+        if [ "${2:-}" = cleanup ]; then stop_main cleanup; else stop_main; fi
         ;;
     update)
-        routing_step 'не удалось загрузить список российских сетей' download || exit 1
-        if scheme_running; then
-            if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1
-            elif tunnel_ok; then
-                routing_step 'не удалось собрать основную таблицу маршрутов' build || exit 1
-                routing_step 'не удалось включить правило основной таблицы' rule_on || exit 1
-            elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1; fi
-        fi
-        routing_step 'не удалось применить правила устройств' device_apply || exit 1
+        countries_set "$DIRECT_COUNTRIES"
+        ;;
+    countries)
+        countries_set "${2:-}"
         ;;
     lists)
         rc=0
@@ -2082,8 +2575,9 @@ case "$1" in
         :   # хук netfilter.d больше не используется (см. блок kill switch)
         ;;
     vpn-restart)
+        [ -z "${2:-}" ] || [ "$2" = "$VPN_IF" ] || { log "перезапуск отменён: основной VPN сменился на $VPN_IF"; exit 1; }
         [ -n "$VPN_RESTART" ] || { log "VPN_RESTART не задан в razvilka.conf"; exit 1; }
-        log "перезапуск VPN: $VPN_RESTART"
+        log "перезапуск VPN: $VPN_IF"
         sh -c "$VPN_RESTART" </dev/null >/dev/null 2>&1 || exit 1; sleep 5; watchdog
         ;;
     doctor)
@@ -2097,6 +2591,6 @@ case "$1" in
         tail -n 8 "$LOG" 2>/dev/null
         ;;
     *)
-        echo "usage: $0 --version|start|stop|update|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
+        echo "usage: $0 --version|start|stop|update|countries ru\|ru+by\|by|vpn-select primary\|secondary\|interface IF|dns-protect on\|off|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
         ;;
 esac

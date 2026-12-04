@@ -13,7 +13,7 @@ setup_router() {
     sed -e "s|^DIR=/opt/razvilka$|DIR=$T|" -e "s|^LOG=/opt/var/log/razvilka.log$|LOG=$T/razvilka.log|" \
         -e "s|/sys/class/net/|$T/sys/class/net/|g" "$ROOT/src/razvilka.sh" > "$T/razvilka.sh"
     echo 'default via 192.0.2.1 dev eth3' > "$T/wan-defaults"
-    : > "$T/rules"; : > "$T/routes1022"; : > "$T/routes1020"; : > "$T/routes1019"; for n in 1030 1031 1032 1033 1034 1035 1036 1037 1038; do : > "$T/routes$n"; done
+    : > "$T/rules"; : > "$T/routes1022"; : > "$T/routes1020"; : > "$T/routes1019"; : > "$T/routes1009"; for n in 1030 1031 1032 1033 1034 1035 1036 1037 1038; do : > "$T/routes$n"; done
     echo kill > "$T/failmode"
     echo '81.0.0.0/8' > "$T/ru.cidr"
     echo 'VPN_SERVERS_EXTRA="198.51.100.1"' > "$T/razvilka.conf"
@@ -33,11 +33,17 @@ ip() {
     [ -f "$T/fail-rule-add" ] && [ "$1 $2" = 'rule add' ] && [ "$(cat "$T/fail-rule-add")" = "$*" ] && return 1
     case "$*" in
         "rule show") cat "$T/rules" ;;
+        "rule show table "*) awk -v t="$4" '$NF==t' "$T/rules" ;;
         "route show table main default") cat "$T/wan-defaults" ;;
         "neigh show") echo '192.168.1.70 dev br0 lladdr aa:bb:cc:dd:ee:01 REACHABLE' ;;
         "link show opkgtun0") [ -f "$T/vpn-present" ] ;;
         "link show nwg1") [ -f "$T/vpn2-present" ] ;;
         "-6 addr show scope global") return 1 ;;
+        "route show table "*" proto "*)
+            awk -v proto="$6" '{
+                tag="boot"; for (i=1;i<NF;i++) if ($i=="proto") tag=$(i+1)
+                if (tag==proto) { sub(/ proto [^ ]+/,""); print }
+            }' "$T/routes$4" ;;
         "route show table "*) n=$4; cat "$T/routes$n" ;;
         "route flush cache") return 0 ;;
         "-batch "*) mock_batch "$2" ;;
@@ -53,12 +59,19 @@ ip() {
         "rule add iif lo table main priority "*)
             echo "$8: from all iif lo lookup main" >> "$T/rules"
             ;;
+        "rule add to 1.1.1.1 iif lo "*|"rule add to 9.9.9.9 iif lo "*)
+            echo "${10}: from all to $4 iif lo lookup $8" >> "$T/rules"
+            ;;
         "rule add to "*)
             echo "$8: from all to $4 lookup main" >> "$T/rules"
             ;;
         "rule del table "*)
             n=$4; p=$6; awk -v p="$p" -v n="$n" 'index($0,p":")!=1 || $NF != n' "$T/rules" > "$T/rules.new"; mv "$T/rules.new" "$T/rules"
             ;;
+        "rule del to "*" iif lo "*)
+            awk -v p="$4" -v n="$8" -v pr="${10}:" '
+                !($1==pr && $4=="to" && $5==p && $6=="iif" && $7=="lo" && $8=="lookup" && $9==n)
+            ' "$T/rules" > "$T/rules.new"; mv "$T/rules.new" "$T/rules" ;;
         "rule del to "*)
             p=$4; awk -v p="$p" 'index($0," to "p" ")==0' "$T/rules" > "$T/rules.new"; mv "$T/rules.new" "$T/rules"
             ;;
@@ -201,7 +214,7 @@ installer_vpn_endpoint_diagnostics() {
     echo direct > "$T/failmode"
     touch "$T/enabled" "$T/vpn-present"
     # Успешная загрузка списка, после которой update строит первую таблицу.
-    curl() { awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$T/ru.new"; }
+    curl() { awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$T/country.new"; }
     for cmd in update start; do
         source_router "$cmd"
         [ "$RC" -ne 0 ]
@@ -462,6 +475,170 @@ real_lock_identifies_owner() {
     [ "$RC" = 0 ] && [ ! -s "$DIR/.lockf" ]
 }
 
+country_profiles_download_and_apply() {
+    set -e
+    setup_router country-profiles
+    : > "$T/enabled"; : > "$T/vpn-present"
+    echo direct > "$T/failmode"
+    curl() {
+        local out= url=
+        while [ $# -gt 0 ]; do
+            case "$1" in -o) out=$2; shift 2 ;; *) url=$1; shift ;; esac
+        done
+        case "$url" in
+            *ru-aggregated.zone|*country/ru/*) awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$out" ;;
+            *by-aggregated.zone|*country/by/*) awk 'BEGIN {print "5.57.0.0/16"; for (i=0;i<59;i++) printf "198.51.%d.0/24\n",i}' > "$out" ;;
+            *) return 1 ;;
+        esac
+    }
+    source_router countries ru+by
+    [ "$RC" = 0 ]
+    grep -Fxq 'DIRECT_COUNTRIES="ru+by"' "$T/razvilka.conf"
+    grep -Fxq '5.57.0.0/16 via 192.0.2.1 dev eth3' "$T/routes1022"
+    grep -Fxq '81.1.1.0/24 via 192.0.2.1 dev eth3' "$T/routes1022"
+    router status-kv > "$T/status.out"
+    grep -Fxq 'countries=ru+by' "$T/status.out"
+    grep -Eq '^ru= *4156$' "$T/status.out"
+
+    source_router countries by
+    [ "$RC" = 0 ]
+    grep -Fxq 'DIRECT_COUNTRIES="by"' "$T/razvilka.conf"
+    grep -Fxq '5.57.0.0/16 via 192.0.2.1 dev eth3' "$T/routes1022"
+    refute grep -Eq '^81\.' "$T/routes1022"
+    router status-kv > "$T/status.out"
+    grep -Fxq 'countries=by' "$T/status.out"
+    grep -Eq '^ru= *60$' "$T/status.out"
+    router dns-apply
+    router doctor > "$T/doctor.out"
+    grep -Eq 'OK: профиль Беларусь, сетей в списке: +60' "$T/doctor.out"
+}
+
+country_download_failure_preserves_active_profile() {
+    set -e
+    setup_router country-failure
+    : > "$T/enabled"; : > "$T/vpn-present"
+    echo direct > "$T/failmode"
+    cp "$T/ru.cidr" "$T/ru.before"
+    cp "$T/razvilka.conf" "$T/conf.before"
+    cp "$T/routes1022" "$T/routes.before"
+    curl() {
+        local out= url=
+        while [ $# -gt 0 ]; do
+            case "$1" in -o) out=$2; shift 2 ;; *) url=$1; shift ;; esac
+        done
+        case "$url" in
+            *ru-aggregated.zone|*country/ru/*) awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$out" ;;
+            *by-aggregated.zone|*country/by/*) return 1 ;;
+            *) return 1 ;;
+        esac
+    }
+    source_router countries ru+by
+    [ "$RC" -ne 0 ]
+    cmp "$T/ru.before" "$T/ru.cidr"
+    cmp "$T/conf.before" "$T/razvilka.conf"
+    cmp "$T/routes.before" "$T/routes1022"
+    grep -Fq 'не удалось скачать список: Беларусь, оставляю старый' "$T/razvilka.log"
+    refute grep -Fq 'DIRECT_COUNTRIES=' "$T/razvilka.conf"
+
+    source_router countries unknown
+    [ "$RC" -ne 0 ]
+    cmp "$T/conf.before" "$T/razvilka.conf"
+}
+
+country_apply_failure_rolls_back_routes() {
+    set -e
+    setup_router country-apply-failure
+    : > "$T/enabled"; : > "$T/vpn-present"
+    echo direct > "$T/failmode"
+    curl() {
+        local out= url=
+        while [ $# -gt 0 ]; do
+            case "$1" in -o) out=$2; shift 2 ;; *) url=$1; shift ;; esac
+        done
+        case "$url" in
+            *ru-aggregated.zone|*country/ru/*) awk 'BEGIN {for (i=0;i<4096;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$out" ;;
+            *by-aggregated.zone|*country/by/*) awk 'BEGIN {for (i=0;i<60;i++) printf "198.51.%d.0/24\n",i}' > "$out" ;;
+            *) return 1 ;;
+        esac
+    }
+    mock_batch() {
+        if [ "$(basename "$1")" = batch ] && [ ! -f "$T/main-batch-failed" ]; then
+            : > "$T/main-batch-failed"
+            return 1
+        fi
+        awk -v root="$T" -f "$ROOT/tests/mock-routes.awk" "$1"
+    }
+    source_router countries ru+by
+    [ "$RC" -ne 0 ]
+    refute grep -q '^DIRECT_COUNTRIES=' "$T/razvilka.conf"
+    grep -Fxq '81.0.0.0/8' "$T/ru.cidr"
+    grep -Fq 'профиль стран не применён, прежние настройки восстановлены' "$T/razvilka.log"
+    source_router countries by
+    [ "$RC" = 0 ]
+    grep -Fxq 'DIRECT_COUNTRIES="by"' "$T/razvilka.conf"
+}
+
+dns_protection_is_fail_closed() {
+    set -e
+    setup_router dns-protection
+    : > "$T/vpn-present"
+    source_router dns-protect on
+    [ "$RC" = 0 ]
+    prio=30015
+    for ipn in 1.1.1.1 9.9.9.9; do
+        grep -Fxq "$ipn dev opkgtun0 proto 242 metric 10" "$T/routes1009"
+        grep -Fxq "prohibit $ipn proto 242 metric 100" "$T/routes1009"
+        grep -Fxq "$prio: from all to $ipn iif lo lookup 1009" "$T/rules"
+        prio=$((prio - 1))
+    done
+    rm "$T/vpn-present"
+    awk '$2 != "dev"' "$T/routes1009" > "$T/routes.new"; mv "$T/routes.new" "$T/routes1009"
+    source_router dns-apply
+    [ "$RC" = 0 ]
+    refute grep -q ' dev ' "$T/routes1009"
+    grep -Fxq 'prohibit 1.1.1.1 proto 242 metric 100' "$T/routes1009"
+    grep -Fxq 'prohibit 9.9.9.9 proto 242 metric 100' "$T/routes1009"
+    source_router dns-protect off
+    [ "$RC" = 0 ]
+    [ ! -s "$T/routes1009" ]
+    refute grep -q 'lookup 1009' "$T/rules"
+    source_router dns-protect on
+    [ "$RC" = 0 ]
+}
+
+vpn_selection_swaps_roles_and_preserves_protection() {
+    set -e
+    setup_router vpn-selection
+    echo 'VPN2_IF="nwg1"' >> "$T/razvilka.conf"
+    echo 'VPN2_SERVERS_EXTRA="198.51.100.2"' >> "$T/razvilka.conf"
+    : > "$T/enabled"; : > "$T/vpn-present"; : > "$T/vpn2-present"
+    source_router ai-on
+    [ "$RC" = 0 ]
+    source_router start
+    [ "$RC" = 0 ]
+    source_router vpn-select secondary
+    [ "$RC" = 0 ]
+    grep -Fxq 'VPN_IF="nwg1"' "$T/razvilka.conf"
+    grep -Fxq 'VPN2_IF="opkgtun0"' "$T/razvilka.conf"
+    grep -Fxq 'VPN_SERVERS_EXTRA="198.51.100.2"' "$T/razvilka.conf"
+    grep -Fxq 'VPN2_SERVERS_EXTRA="198.51.100.1"' "$T/razvilka.conf"
+    [ "$(grep -c '^VPN_IF=' "$T/razvilka.conf")" -eq 1 ]
+    grep -Fxq 'default dev nwg1 metric 10' "$T/routes1022"
+    grep -Fxq '203.0.113.10 dev nwg1 metric 10' "$T/routes1019"
+    grep -Fxq '1.1.1.1 dev nwg1 proto 242 metric 10' "$T/routes1009"
+
+    source_router vpn-select secondary
+    [ "$RC" = 0 ]
+    grep -Fxq 'VPN_IF="opkgtun0"' "$T/razvilka.conf"
+    grep -Fxq 'default dev opkgtun0 metric 10' "$T/routes1022"
+
+    rm "$T/vpn2-present"
+    source_router vpn-select secondary
+    [ "$RC" -ne 0 ]
+    grep -Fxq 'VPN_IF="opkgtun0"' "$T/razvilka.conf"
+    grep -Fxq 'default dev opkgtun0 metric 10' "$T/routes1022"
+}
+
 ai_routes_stay_closed_when_interface_disappears() {
     set -e
     setup_router ai-happy-path
@@ -531,7 +708,9 @@ doctor_reports_health_and_conflicts() {
     set -e
     setup_router doctor
     : > "$T/enabled"; : > "$T/vpn-present"
-    echo '30022: from all lookup 1022' > "$T/rules"
+    source_router dns-protect on
+    [ "$RC" = 0 ]
+    echo '30022: from all lookup 1022' >> "$T/rules"
     RC=0; router doctor > "$T/doctor.out" 2>&1 || RC=$?
     [ "$RC" -eq 0 ]
     awk '/OK: VPN-интерфейс/{found=1} END{exit !found}' "$T/doctor.out"
@@ -921,6 +1100,50 @@ run_test() {
     fi
 }
 
+queued_update_uses_saved_profile() {
+    set -e
+    local system_flock
+    system_flock=$(type -P flock) || { echo 'SKIP: system flock unavailable'; return 0; }
+    setup_router queued-update
+    export system_flock RZ_TEST_FLOCK="$T/flock-probe"
+    cat > "$RZ_TEST_FLOCK" <<'SH'
+#!/bin/sh
+if [ "$1" = -w ] && [ "$2" = 20 ] && [ "$3" = 9 ]; then touch "$T/queued"; fi
+exec "$system_flock" "$@"
+SH
+    chmod +x "$RZ_TEST_FLOCK"
+    touch "$T/enabled" "$T/vpn-present"
+    echo direct > "$T/failmode"
+    curl() {
+        local src= out= i
+        while [ "$#" -gt 0 ]; do
+            case "$1" in -o) out=$2; shift 2 ;; *) src=$1; shift ;; esac
+        done
+        case "$src" in
+            *by-aggregated.zone)
+                touch "$T/downloading"
+                for ((i=0; i<200; i++)); do
+                    [ ! -e "$T/queued" ] || break
+                    sleep 0.05
+                done
+                [ -e "$T/queued" ] || return 1
+                awk 'BEGIN {for(i=0;i<60;i++) print "80.0." i ".0/24"}' > "$out" ;;
+            *ru-aggregated.zone)
+                awk 'BEGIN {for(i=0;i<3101;i++) printf "81.%d.%d.0/24\n",int(i/256),i%256}' > "$out" ;;
+            *) return 1 ;;
+        esac
+    }
+    router countries by &
+    local first=$! i
+    for ((i=0; i<200; i++)); do [ ! -e "$T/downloading" ] || break; sleep 0.05; done
+    [ -e "$T/downloading" ]
+    LOCK_WAIT=20 router update
+    wait "$first"
+    grep -Fxq 'DIRECT_COUNTRIES="by"' "$T/razvilka.conf"
+    grep -Fxq '80.0.0.0/24 via 192.0.2.1 dev eth3' "$T/routes1022"
+    refute grep -q '^81\.' "$T/ru.cidr" "$T/routes1022"
+}
+
 run_test 'strict kill is fail-closed at boot without a VPN interface' kill_boot_without_vpn
 run_test 'PPPoE WAN routes work on start, reconnect, VPN failure and recovery' pppoe_routing
 run_test 'missing WAN default is distinct from an on-link default' missing_wan_default
@@ -935,6 +1158,11 @@ run_test 'active lock rejects a second writer' active_lock_rejects_second_writer
 run_test 'cron reports the first skip, fifth warning and recovery for each task' cron_reports_skip_series
 run_test 'parallel cron skips are counted across lock handoffs' parallel_cron_skips
 run_test 'real flock reports the owner to the skipped CLI task' real_lock_identifies_owner
+run_test 'country profiles RU+BY and BY download and apply atomically' country_profiles_download_and_apply
+run_test 'country download failure preserves the active profile and routes' country_download_failure_preserves_active_profile
+run_test 'country route failure rolls back profile, list and routes' country_apply_failure_rolls_back_routes
+run_test 'DNS protection has no direct fallback when VPN disappears' dns_protection_is_fail_closed
+run_test 'VPN selection swaps roles and preserves AI and DNS protection' vpn_selection_swaps_roles_and_preserves_protection
 run_test 'doctor reports health and rule conflicts' doctor_reports_health_and_conflicts
 run_test 'AI routes stay closed when the interface disappears' ai_routes_stay_closed_when_interface_disappears
 run_test 'per-device policies are independent and fail-closed' device_policies_are_independent_and_fail_closed
@@ -952,4 +1180,8 @@ run_test 'IPv6 block lifecycle and watchdog are correct' ipv6_block_lifecycle_an
 run_test 'backup and restore roundtrip with archive validation' backup_restore_roundtrip_and_validation
 run_test 'neighbors are sanitized and deduplicated' neighbors_are_sanitized_and_deduplicated
 run_test 'traffic stats read proc net dev' traffic_stats_read_proc_net_dev
+run_test 'queued update reads the country profile after acquiring the lock' queued_update_uses_saved_profile
+. "$ROOT/tests/routing-countries.sh"
+. "$ROOT/tests/routing-dns.sh"
+. "$ROOT/tests/routing-vpn.sh"
 [ "$FAILURES" -eq 0 ]

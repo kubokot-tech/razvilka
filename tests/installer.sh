@@ -35,15 +35,27 @@ cat > "$T/package/razvilka.sh" <<'STUB'
 #!/bin/sh
 new_runtime=1
 d=$T/opt/razvilka
+apply_dns() {
+    [ "$new_runtime" = 1 ] || return 0
+    if [ -f "$d/dns_direct" ]; then rm -f "$T/kernel-dns"; else echo protected > "$T/kernel-dns"; fi
+}
 case "$1" in
     start)
+        apply_dns
         if [ "$new_runtime" = 1 ] && [ -f "$T/fail-start" ]; then
             [ -n "${RZ_INSTALL_STEP_LOG:-}" ] || exit 1
+            [ -f "$T/kernel-dns" ] || exit 1
             echo 'RTNETLINK answers: Operation not supported' >&2
             exit 23
         fi
         touch "$d/enabled" ;;
     stop) rm -f "$d/enabled" ;;
+    dns-clear)
+        [ "$new_runtime" = 1 ] || exit 1
+        rm -f "$T/kernel-dns" ;;
+    dns-apply)
+        apply_dns ;;
+    vpn-cache-migrate) mv "$d/servers.last" "$d/servers.$2.last" || exit 1 ;;
     status-kv) echo 'rule=1' ;;
     stub) grep -Eq '^[0-9]+ install$' "$d/.lockf" || exit 1; echo stub > "$d/stub/index.html" ;;
     update)
@@ -67,6 +79,7 @@ ROUTES
 sh "$T/setup.sh" install --yes --vpn-if tun0 --no-hostname --web-pass sample > "$T/install.out"
 grep -Fq 'ppp0 (маршрут без шлюза)' "$T/install.out"
 grep -Fxq 'ISP_IF="ppp0"' "$router/razvilka.conf"
+grep -Fxq 'DIRECT_COUNTRIES="ru"' "$router/razvilka.conf"
 [ -f "$router/ipv6_block" ]
 [ -s "$router/lighttpd.conf.in" ]
 [ -x "$router/www/log.sh" ]
@@ -83,14 +96,19 @@ rm -f "$router/ipv6_block"
 mkdir -p "$router/backups"
 echo history > "$router/backups/previous.tar.gz"
 echo 'eth0 00000000 010200C0 0003 0 0 10 00000000 0 0 0' >> "$T/proc/net/route"
+echo 'DIRECT_COUNTRIES="ru+by"' >> "$router/razvilka.conf"
 install_router > "$T/reinstall.out"
 grep -Fq 'eth0 (шлюз 192.0.2.1)' "$T/reinstall.out"
+grep -Fxq 'DIRECT_COUNTRIES="ru+by"' "$router/razvilka.conf"
+[ "$(grep -c '^DIRECT_COUNTRIES=' "$router/razvilka.conf")" -eq 1 ]
 [ ! -e "$router/ipv6_block" ]
 grep -qx 'HOSTNAME_LAN=""' "$router/razvilka.conf"
 grep -qx 'LAN_IF="br+"' "$router/razvilka.conf"
 cp "$router/razvilka.conf" "$T/old.conf"
 sed 's/^new_runtime=1$/new_runtime=0/' "$router/razvilka.sh" > "$T/old.sh"
 cp "$T/old.sh" "$router/razvilka.sh"
+rm "$T/kernel-dns"
+echo 203.0.113.8 > "$router/servers.last"
 touch "$T/fail-start"
 echo 'старая ошибка VPN-сервера: повторите с --vpn-server' >> "$T/opt/var/log/razvilka.log"
 if install_router --web-port 99 > "$T/failure.out" 2>&1; then echo 'Failed upgrade reported success' >&2; exit 1; fi
@@ -99,6 +117,10 @@ awk '/RTNETLINK answers: Operation not supported/{cause=NR} /установка 
 if grep -Fq -- '--vpn-server' "$T/failure.out"; then exit 1; fi
 cmp "$T/old.sh" "$router/razvilka.sh"
 cmp "$T/old.conf" "$router/razvilka.conf"
+# start нового runtime успел добавить DNS до ошибки, прежняя версия про DNS не знает.
+[ ! -e "$T/kernel-dns" ]
+grep -Fxq 203.0.113.8 "$router/servers.last"
+[ ! -e "$router/dns_direct" ]
 [ -f "$router/enabled" ]
 [ ! -e "$router/ipv6_block" ]
 grep -qx history "$router/backups/previous.tar.gz"
@@ -126,11 +148,53 @@ grep -qx unrelated "$T/opt/etc/bird.conf"
 [ -x "$T/opt/etc/init.d/S70bird" ]
 [ ! -e "$T/bird-actions" ]
 [ ! -e "$T/opkg-writes" ]
+
+# Обновление при выключенной схеме сразу применяет отдельную настройку DNS.
+rm "$router/enabled" "$T/kernel-dns"
+install_router > "$T/disabled-protected.out"
+[ ! -f "$router/enabled" ]
+[ ! -f "$router/dns_direct" ]
+grep -Fxq protected "$T/kernel-dns"
+touch "$router/dns_direct"
+install_router > "$T/disabled-direct.out"
+[ ! -f "$router/enabled" ]
+[ -f "$router/dns_direct" ]
+[ ! -f "$T/kernel-dns" ]
+
+# Сохранённые команды следуют за интерфейсом при перестановке ролей и повторной установке.
+assert_restart_roles() (
+    . "$router/razvilka.conf"
+    [ "$VPN_IF" = "$1" ] && [ "$VPN_RESTART" = "$2" ] &&
+        [ "$VPN2_IF" = "$3" ] && [ "$VPN2_RESTART" = "$4" ]
+)
+mkdir -p "$T/sys/class/net/nwg1"
+restart_tun='/opt/etc/init.d/S80vpn restart'
+restart_nwg='/opt/etc/init.d/S90awg restart'
+install_router --vpn2-if nwg1 --vpn-restart "$restart_tun" --vpn2-restart "$restart_nwg" > "$T/roles.out"
+assert_restart_roles tun0 "$restart_tun" nwg1 "$restart_nwg"
+sh "$T/setup.sh" install --yes --vpn-if nwg1 --vpn2-if tun0 > "$T/swap.out"
+assert_restart_roles nwg1 "$restart_nwg" tun0 "$restart_tun"
+sh "$T/setup.sh" install --yes > "$T/repeat-swap.out"
+assert_restart_roles nwg1 "$restart_nwg" tun0 "$restart_tun"
+touch "$router/enabled"
+# Старая тестовая сборка не умеет снимать только свои DNS-маршруты.
+# При удалении должен сработать обработчик из пакета, даже если его исходник имеет режим 644.
+chmod 644 "$T/package/razvilka.sh"
+cat > "$router/razvilka.sh" <<'LEGACY'
+#!/bin/sh
+case "$1" in
+    dns-protect) exit 0 ;;
+    stop) touch "$T/unsafe-legacy-stop"; exit 1 ;;
+esac
+LEGACY
+echo protected > "$T/kernel-dns"
 sh "$T/setup.sh" uninstall > "$T/uninstall.out"
+[ ! -e "$T/unsafe-legacy-stop" ] && [ ! -e "$T/kernel-dns" ]
 grep -q 'удалено; списки и настройки оставлены' "$T/uninstall.out"
 grep -qx history "$router/backups/previous.tar.gz"
 [ -f "$router/enabled" ]
 [ ! -e "$router/razvilka.sh" ]
+[ -f "$router/dns_direct" ]
 sh "$T/setup.sh" uninstall --purge > "$T/purge.out"
 [ ! -e "$router" ]
 echo 'Installer upgrade, rollback, preservation and purge checks passed'

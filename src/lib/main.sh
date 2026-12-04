@@ -28,6 +28,7 @@ start_main() {
     routing_step 'не удалось применить правила устройств' device_apply || start_rc=1
     routing_step 'не удалось обновить адреса AI-защиты' ai_refresh || start_rc=1
     routing_step 'не удалось применить AI-защиту' ai_apply || start_rc=1
+    routing_step 'не удалось применить DNS-защиту' dns_apply || start_rc=1
     if tunnel_ok; then
         if [ -f "$KILL_FLAG" ]; then
             routing_step 'не удалось восстановить маршруты после kill switch' kill_off || return 1
@@ -46,6 +47,21 @@ start_main() {
     fi
     return "$start_rc"
 }
+apply_country_routes() {
+    # При смене списка за одну секунду mtime может остаться тем же. Сторожу
+    # также придётся перестроить основную таблицу, если сейчас VPN недоступен.
+    rm -f "$STATE" "$DIR/devices.state" || return 1
+    if scheme_running; then
+        if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || return 1
+        elif tunnel_ok; then
+            routing_step 'не удалось собрать основную таблицу маршрутов' build || return 1
+            routing_step 'не удалось включить правило основной таблицы' rule_on || return 1
+        elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || return 1
+        else routing_step 'не удалось отключить правило основной таблицы' rule_off || return 1; fi
+    fi
+    routing_step 'не удалось применить правила устройств' device_apply || return 1
+}
+
 stop_main() {
     stop_rc=0
     [ "${1:-}" = service ] || rm -f "$ENABLED"
@@ -59,6 +75,7 @@ stop_main() {
     ipv6_block_on || stop_rc=1
     device_apply || stop_rc=1
     ai_apply || stop_rc=1
+    if [ "${1:-}" != cleanup ]; then dns_apply || stop_rc=1; fi
     log "основная схема выключена; политики устройств и AI-защита сохраняют своё состояние"
     return "$stop_rc"
 }
@@ -67,6 +84,8 @@ case "$1" in
     status|status-kv|lookup|why|presets|doctor|neighbors|netfilter|'') ;;
     *) lock_acquire "$1" || exit $? ;;
 esac
+# Параметры могли измениться, пока команда панели ждала flock.
+load_router_config || exit 1
 
 case "$1" in
     neighbors)
@@ -84,6 +103,32 @@ case "$1" in
             off) rm -f "$IPV6_BLOCK_FILE"; ipv6_block_off && log 'внешний IPv6 разрешён' ;;
             *) echo "usage: $0 ipv6-block on|off"; exit 1 ;;
         esac
+        ;;
+    vpn-select)
+        vpn_select "${2:-}" "${3:-}"
+        ;;
+    vpn-cache-migrate)
+        migrate_vpn_cache "${2:-}"
+        ;;
+    dns-protect)
+        case "$2" in
+            on) rm -f "$DNS_DIRECT_FILE" && dns_apply && log 'Включена защита маршрутов роутера к 1.1.1.1 и 9.9.9.9' ;;
+            off)
+                if dns_is_on; then
+                    touch "$DNS_DIRECT_FILE" || exit 1
+                    dns_off || { rm -f "$DNS_DIRECT_FILE" && dns_apply; exit 1; }
+                else
+                    dns_off || exit 1
+                fi
+                log 'Выключена защита маршрутов роутера к 1.1.1.1 и 9.9.9.9' ;;
+            *) echo "usage: $0 dns-protect on|off"; exit 1 ;;
+        esac
+        ;;
+    dns-apply)
+        dns_apply
+        ;;
+    dns-clear)
+        dns_off
         ;;
     device-set)
         device_set "$2" "$3" "${4:-}" "${5:-}" "${6:-}"
@@ -122,18 +167,13 @@ case "$1" in
         start_main
         ;;
     stop)
-        stop_main
+        if [ "${2:-}" = cleanup ]; then stop_main cleanup; else stop_main; fi
         ;;
     update)
-        routing_step 'не удалось загрузить список российских сетей' download || exit 1
-        if scheme_running; then
-            if [ -f "$KILL_FLAG" ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1
-            elif tunnel_ok; then
-                routing_step 'не удалось собрать основную таблицу маршрутов' build || exit 1
-                routing_step 'не удалось включить правило основной таблицы' rule_on || exit 1
-            elif [ "$(failmode)" != direct ]; then routing_step 'не удалось включить kill switch' kill_on || exit 1; fi
-        fi
-        routing_step 'не удалось применить правила устройств' device_apply || exit 1
+        countries_set "$DIRECT_COUNTRIES"
+        ;;
+    countries)
+        countries_set "${2:-}"
         ;;
     lists)
         rc=0
@@ -194,8 +234,9 @@ case "$1" in
         :   # хук netfilter.d больше не используется (см. блок kill switch)
         ;;
     vpn-restart)
+        [ -z "${2:-}" ] || [ "$2" = "$VPN_IF" ] || { log "перезапуск отменён: основной VPN сменился на $VPN_IF"; exit 1; }
         [ -n "$VPN_RESTART" ] || { log "VPN_RESTART не задан в razvilka.conf"; exit 1; }
-        log "перезапуск VPN: $VPN_RESTART"
+        log "перезапуск VPN: $VPN_IF"
         sh -c "$VPN_RESTART" </dev/null >/dev/null 2>&1 || exit 1; sleep 5; watchdog
         ;;
     doctor)
@@ -209,6 +250,6 @@ case "$1" in
         tail -n 8 "$LOG" 2>/dev/null
         ;;
     *)
-        echo "usage: $0 --version|start|stop|update|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
+        echo "usage: $0 --version|start|stop|update|countries ru\|ru+by\|by|vpn-select primary\|secondary\|interface IF|dns-protect on\|off|lists [refresh]|ai-on|ai-off|ai-refresh|ai-apply|backup|restore FILE|neighbors|ipv6-block on\|off|device-set IP default\|direct\|vpn\|vpn-all\|vpn-list [primary\|secondary] [NAME]|device-del IP|device-apply|doctor|why IP|watchdog|mode direct|soft|kill|killtest N|off|stub|netfilter|vpn-restart|status"; exit 1
         ;;
 esac

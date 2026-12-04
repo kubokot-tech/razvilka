@@ -133,7 +133,7 @@ EOF
         servers=
         [ "$selected_ok" = 1 ] && servers=$(vpn_servers "$ifn" "$extra" "$proc")
         [ "$selected_ok" = 1 ] && [ -z "$servers" ] && selected_ok=0
-        [ "$kind" = vpn-all ] || { [ -s "$RU_LIST" ] || download || log 'устройства: список РФ недоступен, российское для VPN-устройств тоже будет заблокировано'; }
+        [ "$kind" = vpn-all ] || { [ -s "$RU_LIST" ] || download || log 'устройства: список стран недоступен, сети прямого доступа для VPN-устройств тоже будут заблокированы'; }
     fi
     {
         echo "route replace prohibit default metric 100 table $t"

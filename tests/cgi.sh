@@ -15,9 +15,14 @@ case "$1" in
         echo 'version=1.2.3-rc.1+fixture'
         [ -f "$RZ_TEST_DIR/disabled" ] && echo 'enabled=0' || echo 'enabled=1'; [ -f "$RZ_TEST_DIR/rule-off" ] && echo 'rule=0' || echo 'rule=1'; echo 'tunnel=1'; echo 'kill=0'; echo 'killtest=0'
         [ -f "$RZ_TEST_DIR/vpn2-enabled" ] && { echo 'vpn2_if=nwg1'; echo 'vpn2_tunnel=1'; }
+        if [ -f "$RZ_TEST_DIR/vpn-swapped" ]; then echo 'vpn2_if=opkgtun0'; fi
+        if [ -f "$RZ_TEST_DIR/dns_direct" ]; then echo 'dns_protect=0'; echo 'dns_active=0'
+        else echo 'dns_protect=1'; [ -f "$RZ_TEST_DIR/dns-failed" ] && echo 'dns_active=0' || echo 'dns_active=1'; fi
+        [ -f "$RZ_TEST_DIR/vpn-swapped" ] && echo 'vpn_restart_available=0' || echo 'vpn_restart_available=1'
         [ -f "$RZ_TEST_DIR/ipv6_block" ] && echo 'ipv6_blocked=1' || echo 'ipv6_blocked=0'
         echo 'vpn_rx_bytes=1000000'; echo 'vpn_tx_bytes=2000000'; echo 'isp_rx_bytes=3000000'; echo 'isp_tx_bytes=4000000'
-        echo 'failmode=direct'; echo 'fails=0'; echo 'vpn_if=opkgtun0'; echo 'ai_routes=42'; echo 'ai_failed=0'
+        echo 'failmode=direct'; echo 'fails=0'; if [ -f "$RZ_TEST_DIR/vpn-swapped" ]; then echo 'vpn_if=nwg1'; else echo 'vpn_if=opkgtun0'; fi; echo 'ai_routes=42'; echo 'ai_failed=0'
+        if [ -f "$RZ_TEST_DIR/countries" ]; then cat "$RZ_TEST_DIR/countries" | sed 's/^/countries=/'; else echo 'countries=ru'; fi
         [ -f "$RZ_TEST_DIR/ai_protect" ] && { echo 'ai_protect=1'; echo 'ai_active=1'; } || { echo 'ai_protect=0'; echo 'ai_active=0'; }
         echo "now=$(date +%s)"
         ;;
@@ -30,6 +35,15 @@ case "$1" in
     device-del) echo "device-del $2" >> "$RZ_TEST_DIR/actions" ;;
     doctor) echo 'OK: test diagnostic' ;;
     backup) mkdir -p "$RZ_TEST_DIR/backups"; echo 'secret-backup' > "$RZ_TEST_DIR/backups/backup-test.tar.gz"; echo "$RZ_TEST_DIR/backups/backup-test.tar.gz" ;;
+    countries) echo "countries $2" >> "$RZ_TEST_DIR/actions"; echo "$2" > "$RZ_TEST_DIR/countries" ;;
+    vpn-select)
+        echo "vpn-select $2 $3" >> "$RZ_TEST_DIR/actions"
+        [ "$2" = interface ] || exit 1
+        case "$3" in nwg1) touch "$RZ_TEST_DIR/vpn-swapped" ;; opkgtun0) rm -f "$RZ_TEST_DIR/vpn-swapped" ;; *) exit 1 ;; esac ;;
+    vpn-restart)
+        [ "$2" = opkgtun0 ] && [ ! -f "$RZ_TEST_DIR/vpn-swapped" ] || exit 1
+        echo "vpn-restart $2" >> "$RZ_TEST_DIR/actions" ;;
+    dns-protect) echo "dns-protect $2" >> "$RZ_TEST_DIR/actions"; if [ "$2" = on ]; then rm -f "$RZ_TEST_DIR/dns_direct"; else touch "$RZ_TEST_DIR/dns_direct"; fi ;;
     ipv6-block) echo "ipv6-block $2" >> "$RZ_TEST_DIR/actions"; [ "$2" = on ] && touch "$RZ_TEST_DIR/ipv6_block" || rm -f "$RZ_TEST_DIR/ipv6_block" ;;
     lookup)
         printf '%s|%s|%s\n' "$2" "${3:-}" "${4:-}" >> "$RZ_TEST_DIR/lookup.calls"
@@ -251,7 +265,7 @@ public_lookup_summarizes_mixed_routes() {
     awk '
         index($0, "<b>mixed.example</b>") && index($0, "2 адреса") && index($0, "1 через VPN") && index($0, "1 напрямую") { summary=1 }
         index($0, "203.0.113.10") && index($0, "Адрес входит в список защиты Claude Code и ChatGPT") { vpn=1 }
-        index($0, "203.0.113.20") && index($0, "Российская сеть") && index($0, "напрямую") { direct=1 }
+        index($0, "203.0.113.20") && index($0, "Сеть RU") && index($0, "напрямую") { direct=1 }
         END { exit !(summary && vpn && direct) }
     ' "$T/public-mixed.out"
 }
@@ -439,7 +453,7 @@ busy_writer_preserves_lists() {
     grep -Fq "$expected" "$RZ_TEST_LOG"
     : > "$T/.lockf"
     get_page busy-detail.out 'msg=busy&skipped=add_entry&owner=lists'
-    grep -F 'class="msg"' "$T/busy-detail.out" | grep -Fq "$expected"
+    grep -F 'class="msg busy" role="status"' "$T/busy-detail.out" | grep -Fq "$expected"
     grep -F 'entry warn' "$T/busy-detail.out" | grep -Fq "$expected"
     get_status public-busy.out
     if grep -Fq "$expected" "$T/public-busy.out"; then return 1; fi
@@ -461,6 +475,63 @@ footers_show_installed_version() {
     done
 }
 
+country_profile_saves_through_panel() {
+    set -e
+    echo 'ru+by' > "$T/countries"
+    get_page countries-before.out
+    grep -Fq '<option value="ru+by" selected>Россия + Беларусь</option>' "$T/countries-before.out"
+    grep -Fq 'Сети RU+BY напрямую' "$T/countries-before.out"
+    post_page countries-post.out 'action=countries_save&countries=by' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=countries_saved' "$T/countries-post.out"
+    grep -Fxq 'countries by' "$T/actions"
+    get_page countries-after.out
+    get_status countries-status.out
+    grep -Fq '<option value="by" selected>Только Беларусь</option>' "$T/countries-after.out"
+    grep -Fq 'сейчас: BY' "$T/countries-after.out"
+    grep -Fq 'Список сетей BY' "$T/countries-status.out"
+}
+
+dns_and_vpn_controls_work() {
+    set -e
+    get_page dns-before.out
+    grep -Fq 'российское — напрямую, иностранное — через VPN.' "$T/dns-before.out"
+    grep -Fq 'id="dns-protect" type="checkbox" name="dns_protect" value="1" aria-describedby="dns-help" checked' "$T/dns-before.out"
+    touch "$T/dns-failed"
+    get_status dns-failed.out
+    grep -Fq 'защита не подтверждена' "$T/dns-failed.out"
+    if grep -Fq 'выход через провайдера закрыт' "$T/dns-failed.out"; then exit 1; fi
+    rm "$T/dns-failed"
+    get_status dns-active.out
+    grep -Fq 'выход через провайдера закрыт' "$T/dns-active.out"
+    post_page dns-off.out 'action=dns_save' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=dns_off' "$T/dns-off.out"
+    [ -f "$T/dns_direct" ]
+    post_page dns-on.out 'action=dns_save&dns_protect=1' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=dns_on' "$T/dns-on.out"
+    [ ! -f "$T/dns_direct" ]
+
+    : > "$T/vpn2-enabled"
+    get_page vpn-before.out
+    grep -Fq '<option value="nwg1">nwg1' "$T/vpn-before.out"
+    grep -Fq 'type="hidden" name="vpn_if" value="opkgtun0"' "$T/vpn-before.out"
+    post_page restart-before.out 'action=vpn_restart&vpn_if=opkgtun0' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=vpn_restart' "$T/restart-before.out"
+    grep -Fxq 'vpn-restart opkgtun0' "$T/actions"
+    post_page vpn-select.out 'action=vpn_select_save&vpn_if=nwg1' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=vpn_selected' "$T/vpn-select.out"
+    grep -Fxq 'vpn-select interface nwg1' "$T/actions"
+    post_page vpn-retry.out 'action=vpn_select_save&vpn_if=nwg1' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    get_page vpn-after.out 'msg=vpn_selected'
+    grep -Fq 'Основной VPN — nwg1' "$T/vpn-after.out"
+    post_page restart-stale.out 'action=vpn_restart&vpn_if=opkgtun0' 'http://192.168.1.1:98' "razvilka_csrf=$TOKEN"
+    grep -Fq 'Location: ?msg=vpn_restart_error' "$T/restart-stale.out"
+    get_page restart-error.out 'msg=vpn_restart_error'
+    grep -Fq 'class="msg error" role="alert"' "$T/restart-error.out"
+    grep -Fq '<option value="nwg1" selected>' "$T/vpn-after.out"
+    if grep -Fq 'value="vpn_restart"' "$T/vpn-after.out"; then exit 1; fi
+    rm -f "$T/vpn-swapped" "$T/vpn2-enabled"
+}
+
 panel_actions_wait_for_lock() {
     set -e
     rm -f "$T/busy-start"
@@ -471,7 +542,9 @@ panel_actions_wait_for_lock() {
 operation_progress_is_accessible_and_prevents_double_submit() {
     set -e
     echo '192.168.1.60|vpn-list|primary|TV' > "$T/devices.conf"
-    get_page progress.out
+    touch "$T/vpn2-enabled"
+    get_page progress.out 2>"$T/render.err"
+    if [ -s "$T/render.err" ]; then cat "$T/render.err" >&2; return 1; fi
     awk 'index($0, "id=\"operation-status\"") {status=1} index($0, "role=\"status\" aria-live=\"polite\"") {live=1} index($0, " hidden>") {hidden=1} END{exit !(status&&live&&hidden)}' "$T/progress.out"
     grep -Fq 'class="rkn-spinner"' "$T/progress.out"
     grep -Fq '>РКН</text>' "$T/progress.out"
@@ -508,6 +581,8 @@ run_test 'log download requires login and preserves every byte' log_download_ret
 run_test 'neighbor option populates device form' neighbor_option_populates_device_form
 run_test 'traffic cards show formatted bytes' traffic_cards_show_formatted_bytes
 run_test 'both footers show the installed version and GitHub link' footers_show_installed_version
+run_test 'country profile saves through the panel and public status' country_profile_saves_through_panel
+run_test 'DNS and primary VPN controls save through the panel' dns_and_vpn_controls_work
 run_test 'panel actions wait for lock' panel_actions_wait_for_lock
 run_test 'operation progress is accessible and prevents double submit' operation_progress_is_accessible_and_prevents_double_submit
 [ "$FAILURES" -eq 0 ]
