@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-05
+
+### Fixed
+
+- При повторном обновлении после отката Развилка объединяет адреса VPN-сервера из старого кэша и кэша интерфейса. Если туннель недоступен, маршрут для переподключения сохраняется и для адреса, который старая версия узнала после отката.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added
@@ -56,7 +62,8 @@
 - При обрыве выбранного туннеля защищённые IPv4-адреса сохраняют запрещающий маршрут. Доступ к домашней сети сохраняется.
 - Панель отправляет выбранную команду при первом нажатии, корректно ждёт занятую блокировку и может запуститься по основному LAN-адресу, пока дополнительный адрес недоступен.
 
-[Unreleased]: https://github.com/kubokot-tech/razvilka/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/kubokot-tech/razvilka/compare/v1.1.1...HEAD
+[1.1.1]: https://github.com/kubokot-tech/razvilka/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/kubokot-tech/razvilka/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/kubokot-tech/razvilka/compare/v1.0.1...v1.0.2
 [1.0.1]: https://github.com/kubokot-tech/razvilka/compare/v1.0.0...v1.0.1

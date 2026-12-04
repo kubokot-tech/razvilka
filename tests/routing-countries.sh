@@ -107,6 +107,31 @@ country_by_captive() {
     grep -Fq '93.84.0.0/24' "$T/ipset.restore"
 }
 
+country_config_rename_failure_restores_profile() {
+    setup_router country-config-rename
+    country_fixture_sources
+    touch "$T/vpn-present"
+    router start
+    cp "$T/ru.cidr" "$T/old.cidr"
+    cp "$T/razvilka.conf" "$T/old.conf"
+    mv() {
+        if [ "${3:-}" = "$T/razvilka.conf" ]; then
+            cp "$T/routes1022" "$T/routes-at-rename"
+            return 1
+        fi
+        command mv "$@"
+    }
+    export -f mv
+    source_router countries by
+    [ "$RC" -ne 0 ]
+    grep -Fq '93.84.0.0/24 via' "$T/routes-at-rename"
+    cmp "$T/old.cidr" "$T/ru.cidr"
+    cmp "$T/old.conf" "$T/razvilka.conf"
+    grep -Fq '81.0.0.0/8 via' "$T/routes1022"
+    refute grep -Fq '93.84.0.0/24 via' "$T/routes1022"
+}
+
+run_test 'final country config rename failure restores the original list and routes' country_config_rename_failure_restores_profile
 run_test 'partial disk write preserves the active country list' country_list_write_failure
 run_test 'country changes refresh device routes and the main table after VPN recovery' country_tables_follow_lists
 run_test 'daily update restores working country routes or caches the first verified list for a retry' country_update_retry_and_rollback

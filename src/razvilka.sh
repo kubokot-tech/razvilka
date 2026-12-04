@@ -33,7 +33,7 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
-RAZVILKA_VERSION='1.1.0'
+RAZVILKA_VERSION='1.1.1'
 if [ "${1:-}" = --version ]; then
     printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
     exit 0
@@ -252,15 +252,31 @@ valid_public_prefix() {
 # Адреса VPN-сервера — должны идти напрямую, иначе петля. Источники:
 # соединения процесса VPN-клиента (VPN_PROCESS), endpoints AmneziaWG/WireGuard, VPN_SERVERS_EXTRA.
 # Последние найденные запоминаются: когда VPN лежит, соединения нет, а адрес всё равно нужен.
+write_vpn_cache() (
+    cache=$1
+    # Чтение статуса может обновить адреса одновременно с миграцией.
+    flock -x 5 || exit 1
+    [ ! -e "$cache" ] || [ -f "$cache" ] || exit 1
+    tmp=$(mktemp "$cache.XXXXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    if [ "$#" -eq 2 ]; then
+        # При живом туннеле запоминаем текущие адреса сервера.
+        printf '%s\n' "$2" > "$tmp" && mv -f "$tmp" "$cache"
+    else
+        # После отката старая версия могла записать новый адрес в servers.last.
+        legacy=$DIR/servers.last
+        set -- "$legacy"
+        [ ! -f "$cache" ] || set -- "$@" "$cache"
+        LC_ALL=C sort -u "$@" > "$tmp" && mv -f "$tmp" "$cache" && rm -f "$legacy"
+    fi
+) 5>>"$DIR/.vpn-cache.lock"
+
 migrate_vpn_cache() (
     iface=${1:-}
     case "$iface" in ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.+-]*) return 1 ;; esac
     [ -f "$DIR/servers.last" ] || return 0
     [ "$iface" = "$VPN_IF" ] || { log 'не удалось привязать кэш VPN: основной интерфейс изменился'; return 1; }
-    cache="$DIR/servers.$iface.last"
-    # Не перезаписываем более свежие адреса, найденные одновременным status-kv.
-    [ -f "$cache" ] || ln "$DIR/servers.last" "$cache" || [ -f "$cache" ] || return 1
-    rm -f "$DIR/servers.last"
+    write_vpn_cache "$DIR/servers.$iface.last"
 )
 
 vpn_servers() {
@@ -273,10 +289,7 @@ vpn_servers() {
         done
     } | grep -E "$IPV4" | grep -vE '^(0\.|127\.|10\.|192\.168\.)' | sort -u)
     if [ -n "$live" ] && [ "$live" != "$(cat "$cache" 2>/dev/null)" ]; then
-        # status и lookup могут выполняться одновременно с watchdog.
-        tmp_cache=$(mktemp "$cache.XXXXXXXX") && {
-            printf '%s\n' "$live" > "$tmp_cache" && mv -f "$tmp_cache" "$cache" || rm -f "$tmp_cache"
-        }
+        write_vpn_cache "$cache" "$live"
     elif [ ! -f "$cache" ] && [ "$ifn" = "$VPN_IF" ]; then
         # Обновление с 1.0.2: до первой смены ролей legacy-файл относится к основному VPN.
         cache=$DIR/servers.last

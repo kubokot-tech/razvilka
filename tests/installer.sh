@@ -13,6 +13,7 @@ awk -v helper="$ROOT/src/lib/lock.sh" '/^@LOCK_HELPERS@$/ {while ((getline line 
 sed -e "s|/opt|$T/opt|g" -e "s|/sys/|$T/sys/|g" -e "s|/proc/|$T/proc/|g" \
     -e 's|^@PAYLOAD@$|payload() { COPYFILE_DISABLE=1 tar czf - -C "$T/package" . \| base64; }|' > "$T/setup.sh"
 cp -R "$ROOT/src" "$T/package"
+sed "s|/opt/|$T/opt/|g" "$T/package/razvilka.sh" > "$T/cache-runtime.sh"
 # Все команды, читающие или меняющие состояние роутера, работают только с этим каталогом.
 for cmd in id ip ip6tables ping ndmc flock nslookup sleep; do
     printf '#!/bin/sh\nexit 0\n' > "$bin/$cmd"
@@ -55,7 +56,7 @@ case "$1" in
         rm -f "$T/kernel-dns" ;;
     dns-apply)
         apply_dns ;;
-    vpn-cache-migrate) mv "$d/servers.last" "$d/servers.$2.last" || exit 1 ;;
+    vpn-cache-migrate) exec sh "$T/cache-runtime.sh" "$@" ;;
     status-kv) echo 'rule=1' ;;
     stub) grep -Eq '^[0-9]+ install$' "$d/.lockf" || exit 1; echo stub > "$d/stub/index.html" ;;
     update)
@@ -120,6 +121,9 @@ cmp "$T/old.conf" "$router/razvilka.conf"
 # start нового runtime успел добавить DNS до ошибки, прежняя версия про DNS не знает.
 [ ! -e "$T/kernel-dns" ]
 grep -Fxq 203.0.113.8 "$router/servers.last"
+grep -Fxq 203.0.113.8 "$router/servers.tun0.last"
+# После отката старый клиент увидел новый endpoint, пока кэш интерфейса остался прежним.
+printf '%s\n' 203.0.113.9 203.0.113.9 > "$router/servers.last"
 [ ! -e "$router/dns_direct" ]
 [ -f "$router/enabled" ]
 [ ! -e "$router/ipv6_block" ]
@@ -138,9 +142,26 @@ cmp "$T/old.sh" "$router/razvilka.sh"
 cmp "$T/old.conf" "$router/razvilka.conf"
 [ -f "$router/enabled" ]
 cp "$ROOT/src/www/backup.sh" "$T/package/www/backup.sh"
+# Ошибка последнего переименования конфига после миграции кэша.
+cat > "$bin/mv" <<'STUB'
+#!/bin/sh
+if [ "${2##*/}" = new.conf ] && [ "${3:-}" = "$T/opt/razvilka/razvilka.conf" ]; then exit 1; fi
+exec /bin/mv "$@"
+STUB
+chmod +x "$bin/mv"
+if install_router --web-port 99 > "$T/config-mv.out" 2>&1; then exit 1; fi
+grep -Fq 'не удалось установить настройки' "$T/config-mv.out"
+cmp "$T/old.conf" "$router/razvilka.conf"
+cmp "$T/old.sh" "$router/razvilka.sh"
+[ -f "$router/enabled" ]
+grep -Fxq 203.0.113.9 "$router/servers.last"
+rm "$bin/mv"
 mkdir -p "$T/opt/Bird4Static/lists"
 echo example.org > "$T/opt/Bird4Static/lists/user-vpn.list"
 install_router --vpn-server 203.0.113.7 > "$T/bird-migration.out"
+[ ! -e "$router/servers.last" ]
+printf '%s\n' 203.0.113.8 203.0.113.9 > "$T/expected-servers"
+cmp "$T/expected-servers" "$router/servers.tun0.last"
 grep -Fxq 'VPN_SERVERS_EXTRA="203.0.113.7"' "$router/razvilka.conf"
 grep -qx example.org "$router/lists/vpn.list"
 [ ! -d "$T/opt/Bird4Static" ]
