@@ -33,7 +33,9 @@ ip() {
     [ -f "$T/fail-rule-add" ] && [ "$1 $2" = 'rule add' ] && [ "$(cat "$T/fail-rule-add")" = "$*" ] && return 1
     case "$*" in
         "rule show") cat "$T/rules" ;;
-        "rule show table "*) awk -v t="$4" '$NF==t' "$T/rules" ;;
+        "rule show table "*)
+            if [ "${RZ_TEST_BUSYBOX_IP_RULE:-0}" = 1 ]; then echo '"ip rule show" does not take any arguments.' >&2; return 1; fi
+            awk -v t="$4" '$NF==t' "$T/rules" ;;
         "route show table main default") cat "$T/wan-defaults" ;;
         "neigh show") echo '192.168.1.70 dev br0 lladdr aa:bb:cc:dd:ee:01 REACHABLE' ;;
         "link show opkgtun0") [ -f "$T/vpn-present" ] ;;

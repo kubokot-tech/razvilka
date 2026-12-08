@@ -33,7 +33,7 @@
 #   razvilka.sh vpn-restart           перезапустить VPN (команда VPN_RESTART из razvilka.conf)
 #   razvilka.sh status | status-kv
 
-RAZVILKA_VERSION='1.1.1'
+RAZVILKA_VERSION='1.1.2'
 if [ "${1:-}" = --version ]; then
     printf 'Razvilka %s\n' "$RAZVILKA_VERSION"
     exit 0
@@ -951,7 +951,8 @@ dns_rules_ok() (
     done
     # Ядро фильтрует по номеру таблицы, даже если iprule печатает имя из rt_tables.
     # Любая лишняя ссылка (включая чужой приоритет) исключает захват таблицы.
-    selected=$(ip rule show table "$DNS_TABLE") || exit 1
+    rules=$(ip rule show) || exit 1
+    selected=$(printf '%s\n' "$rules" | awk -v table="$DNS_TABLE" '$NF == table')
     [ "$(printf '%s\n' "$selected" | awk 'NF {n++} END {print n+0}')" = "$count" ]
 )
 

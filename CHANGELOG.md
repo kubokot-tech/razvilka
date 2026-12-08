@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [1.1.2] - 2026-12-08
+
+### Fixed
+
+- DNS-защита совместима с BusyBox `ip` на Keenetic: список правил фильтруется без неподдерживаемого аргумента `ip rule show table`. Проверка чужих ссылок на таблицу сохранена.
+
 ## [1.1.1] - 2026-12-05
 
 ### Fixed
@@ -62,7 +68,8 @@
 - При обрыве выбранного туннеля защищённые IPv4-адреса сохраняют запрещающий маршрут. Доступ к домашней сети сохраняется.
 - Панель отправляет выбранную команду при первом нажатии, корректно ждёт занятую блокировку и может запуститься по основному LAN-адресу, пока дополнительный адрес недоступен.
 
-[Unreleased]: https://github.com/kubokot-tech/razvilka/compare/v1.1.1...HEAD
+[Unreleased]: https://github.com/kubokot-tech/razvilka/compare/v1.1.2...HEAD
+[1.1.2]: https://github.com/kubokot-tech/razvilka/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/kubokot-tech/razvilka/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/kubokot-tech/razvilka/compare/v1.0.2...v1.1.0
 [1.0.2]: https://github.com/kubokot-tech/razvilka/compare/v1.0.1...v1.0.2

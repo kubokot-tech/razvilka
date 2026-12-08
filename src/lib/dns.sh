@@ -48,7 +48,8 @@ dns_rules_ok() (
     done
     # Ядро фильтрует по номеру таблицы, даже если iprule печатает имя из rt_tables.
     # Любая лишняя ссылка (включая чужой приоритет) исключает захват таблицы.
-    selected=$(ip rule show table "$DNS_TABLE") || exit 1
+    rules=$(ip rule show) || exit 1
+    selected=$(printf '%s\n' "$rules" | awk -v table="$DNS_TABLE" '$NF == table')
     [ "$(printf '%s\n' "$selected" | awk 'NF {n++} END {print n+0}')" = "$count" ]
 )
 

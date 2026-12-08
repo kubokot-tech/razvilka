@@ -146,6 +146,18 @@ dns_failed_vpn_selection_restores_primary() {
     refute grep -q nwg1 "$T/routes1009"
 }
 
+dns_busybox_rule_listing() {
+    set -e
+    setup_router dns-busybox-rules
+    touch "$T/vpn-present"
+    RZ_TEST_BUSYBOX_IP_RULE=1; export RZ_TEST_BUSYBOX_IP_RULE
+    source_router dns-protect on
+    [ "$RC" -eq 0 ]
+    source_router dns-protect off
+    [ "$RC" -eq 0 ]
+}
+
+run_test 'BusyBox ip rule show needs no table argument' dns_busybox_rule_listing
 run_test 'failed installation without a VPN endpoint releases only its own DNS routes' dns_failed_install_rolls_back_kernel_rules
 run_test 'VPN selection rolls back on a partial DNS route update' dns_failed_vpn_selection_restores_primary
 run_test 'DNS protection preserves foreign policy rules and routes' dns_preserves_foreign_rules_and_routes
