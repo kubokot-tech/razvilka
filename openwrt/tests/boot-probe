@@ -1,0 +1,39 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=sh disable=SC2034
+# Only installed inside the disposable QEMU guest. Runs after firewall4,
+# before netifd. Count any unexpected WAN packet and keep it inside the lab.
+START=19
+
+probe() {
+    until ip -4 addr show br-lan 2>/dev/null | grep -q 'inet 192.168.1.1/'; do sleep 1; done
+    sh /etc/razvilka-test-lan || return 1
+    for _i in $(seq 1 12); do
+        ip netns exec client ping -c1 -W1 203.0.113.12 &
+        ip netns exec client ping -c1 -W1 "$claude" &
+        ping -c1 -W1 1.1.1.1 &
+        ping -c1 -W1 9.9.9.9 &
+        sleep 1
+    done
+    wait
+    nft list table inet test_boot
+    touch /tmp/probe-finished
+}
+
+boot() {
+    claude=$(awk -F'|' '$1=="claude.ai" {print $2; exit}' /etc/razvilka/ai.dns.map)
+    [ -n "$claude" ] || return 1
+    nft -f - <<RULES || return 1
+table inet test_boot {
+    chain incoming {
+        type filter hook prerouting priority -10; policy accept;
+        iifname "br-lan" ip daddr { 203.0.113.12, $claude } counter
+    }
+    chain outbound {
+        type filter hook postrouting priority 90; policy accept;
+        oifname "eth1" ip daddr { 203.0.113.12, $claude, 1.1.1.1, 9.9.9.9 } counter drop
+    }
+}
+RULES
+    nft list table inet razvilka_boot > /tmp/armed-at-boot || return 1
+    probe </dev/null >/tmp/probe.log 2>&1 &
+}

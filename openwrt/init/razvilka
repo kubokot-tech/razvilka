@@ -1,0 +1,78 @@
+#!/bin/sh /etc/rc.common
+# shellcheck shell=sh
+# shellcheck disable=SC2034
+USE_PROCD=1
+START=18
+STOP=89
+RUNTIME=/tmp/razvilka
+CLI=/usr/bin/razvilka
+
+start_service() {
+    if ! (umask 077; mkdir "$RUNTIME") 2>/dev/null; then
+        [ ! -L "$RUNTIME" ] && [ -n "$(find "$RUNTIME" -maxdepth 0 -type d -user root)" ] &&
+            chmod 700 "$RUNTIME" || return 1
+    fi
+    if [ ! -f "$RUNTIME/active" ]; then
+        rm -f /etc/razvilka/.service-stopped
+        # S18 запускается до firewall4 и netifd. Здесь нужна синхронная защита.
+        "$CLI" openwrt-arm || logger -t razvilka 'Ошибка временной защиты при запуске'
+        touch "$RUNTIME/active" "$RUNTIME/pending" || return 1
+    fi
+    procd_open_instance
+    # Через rc.common сторож удерживал бы procd_lock всё время работы.
+    procd_set_param command /bin/sh -c '. /etc/init.d/razvilka; worker'
+    procd_set_param respawn 3600 5 5
+    procd_set_param stderr 1
+    procd_close_instance
+}
+
+stop_service() {
+    rm -f "$RUNTIME/active" "$RUNTIME/pending"
+}
+
+service_stopped() {
+    # Установщик держит общую блокировку и сам управляет откатом правил.
+    [ "${RZ_UPGRADE:-0}" != 1 ] || return 0
+    LOCK_WAIT=60 "$CLI" service-stop
+}
+
+reload_service() {
+    [ ! -f "$RUNTIME/active" ] || touch "$RUNTIME/pending"
+}
+
+read_uptime() {
+    read -r up rest < /proc/uptime || return 1
+    now=${up%.*}
+}
+
+# Сроки считаем по uptime. После перезагрузки через 5 минут (после NTP)
+# сверяем возраст списка стран, чтобы ежедневный рестарт не отменял обновление.
+worker() {
+    export LOCK_QUIET_BUSY=1
+    read_uptime || return 1
+    check=$((now + 60))
+    lists=$((now + 3600))
+    update=$((now + 300))
+    while [ -f "$RUNTIME/active" ]; do
+        read_uptime || return 1
+        if [ -f "$RUNTIME/pending" ] || [ "$now" -ge "$check" ]; then
+            rm -f "$RUNTIME/pending"
+            rc=0
+            "$CLI" openwrt-poll || rc=$?
+            if [ "$rc" = 2 ] || [ -f "$RUNTIME/boot" ]; then check=$((now + 5)); else check=$((now + 60)); fi
+        elif [ "$now" -ge "$lists" ]; then
+            if "$CLI" lists; then lists=$((now + 3600)); else lists=$((now + 300)); fi
+        elif [ "$now" -ge "$update" ]; then
+            saved=$(date -r /etc/razvilka/ru.cidr +%s 2>/dev/null || echo 0)
+            age=$(( $(date +%s) - saved ))
+            if [ "$age" -ge 0 ] && [ "$age" -lt 86400 ]; then
+                update=$((now + 86400 - age))
+            elif "$CLI" update; then
+                update=$((now + 86400))
+            else
+                update=$((now + 3600))
+            fi
+        fi
+        sleep 2
+    done
+}

@@ -1,0 +1,18 @@
+name: OpenWrt
+on:
+  push:
+    branches: ['**']
+    paths: ['src/**', 'VERSION', 'openwrt/**', 'dist/razvilka-openwrt.sh', '.github/workflows/openwrt.yml']
+  pull_request:
+    paths: ['src/**', 'VERSION', 'openwrt/**', 'dist/razvilka-openwrt.sh', '.github/workflows/openwrt.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: shellcheck -x --severity=error openwrt/*.sh openwrt/init/* openwrt/hotplug/* openwrt/tests/*.sh openwrt/tests/boot-probe
+      - run: openwrt/tests/run.sh

@@ -1,0 +1,8 @@
+# shellcheck shell=sh
+# hotplug-call подключает файл через ".". Никаких exit, DNS-запросов
+# и ожидания блокировки внутри последовательной очереди событий netifd.
+case "$ACTION" in
+    ifup|ifdown|ifupdate)
+        if [ -f /tmp/razvilka/active ]; then touch /tmp/razvilka/pending; fi
+        ;;
+esac
